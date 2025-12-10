@@ -116,45 +116,51 @@ def generate_heatmap_pillow(pil_image, points, image_width, image_height):
             heatmap[y1:y2, x1:x2] += kernel[ky1:ky2, kx1:kx2] * score
     
     if np.max(heatmap) > 0:
-        heatmap /= np.max(heatmap)
+        heatmap_normalized = heatmap / np.max(heatmap)
+    else:
+        heatmap_normalized = heatmap
     
-    heatmap = np.power(heatmap, 2)
-    heatmap_uint8 = (heatmap * 255).astype(np.uint8)
+    heatmap_normalized = np.power(heatmap_normalized, 1.5)
     
-    heatmap_overlay = np.zeros((height, width, 4), dtype=np.uint8)
-    
-    low_mask = heatmap_uint8 < 50
-    mid_mask = (heatmap_uint8 >= 50) & (heatmap_uint8 < 180)
-    high_mask = heatmap_uint8 >= 180
-    
-    heatmap_overlay[high_mask] = [255, 255, 255, 180]
-    heatmap_overlay[mid_mask] = [200, 200, 200, 120]
-    
-    overlay_img = Image.fromarray(heatmap_overlay, mode="RGBA")
     base_img = pil_image.convert("RGBA")
+    base_array = np.array(base_img)
     
-    result_img = Image.alpha_composite(base_img, overlay_img)
+    darken_layer = np.zeros((height, width, 4), dtype=np.uint8)
+    darken_alpha = ((1 - heatmap_normalized) * 120).astype(np.uint8)
+    darken_layer[:, :, 3] = darken_alpha
+    
+    darken_img = Image.fromarray(darken_layer, mode="RGBA")
+    result_img = Image.alpha_composite(base_img, darken_img)
+    
+    highlight_layer = np.zeros((height, width, 4), dtype=np.uint8)
+    high_attention = heatmap_normalized > 0.6
+    highlight_layer[high_attention, 0] = 255
+    highlight_layer[high_attention, 1] = 255
+    highlight_layer[high_attention, 2] = 200
+    highlight_alpha = (heatmap_normalized * 60).astype(np.uint8)
+    highlight_alpha[~high_attention] = 0
+    highlight_layer[:, :, 3] = highlight_alpha
+    
+    highlight_img = Image.fromarray(highlight_layer, mode="RGBA")
+    result_img = Image.alpha_composite(result_img, highlight_img)
+    
     heatmap_img = result_img.convert("RGB")
     draw = ImageDraw.Draw(heatmap_img)
     
     CIRCLE_RADIUS = 20
-    MARGIN = 10
     
-    filtered_points = []
     pixel_points = []
-    
     for pt in points:
         px = int((pt['x'] / 1000) * width)
         py = int((pt['y'] / 1000) * height)
-        
-        if MARGIN <= px <= width - MARGIN and MARGIN <= py <= height - MARGIN:
-            filtered_points.append(pt)
-            pixel_points.append((px, py))
+        px = max(CIRCLE_RADIUS, min(width - CIRCLE_RADIUS, px))
+        py = max(CIRCLE_RADIUS, min(height - CIRCLE_RADIUS, py))
+        pixel_points.append((px, py))
     
     for i in range(len(pixel_points) - 1):
         start = pixel_points[i]
         end = pixel_points[i + 1]
-        next_pt = filtered_points[i + 1]
+        next_pt = points[i + 1]
         risk = next_pt.get('drop_off_risk', 'Low')
         
         if risk == 'High':
@@ -168,7 +174,7 @@ def generate_heatmap_pillow(pil_image, points, image_width, image_height):
         draw.line([start, end], fill=color, width=3)
     
     for i, (px, py) in enumerate(pixel_points):
-        pt = filtered_points[i]
+        pt = points[i]
         risk = pt.get('drop_off_risk', 'Low')
         
         if risk == 'High':
@@ -202,7 +208,7 @@ def generate_heatmap_pillow(pil_image, points, image_width, image_height):
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
         draw.text((px - tw // 2, py - th // 2), text, fill=text_color, font=font)
     
-    return heatmap_img, filtered_points
+    return heatmap_img
 
 @app.get("/health")
 async def health_check():
@@ -242,45 +248,73 @@ async def analyze_image(file: UploadFile = File(...)):
         logger.info(f"Resized: {target_width}x{target_height}, API: {api_width}x{api_height}, Size: {len(img_bytes)/1024:.1f}KB")
         
         analysis_prompt = f"""
-당신은 이커머스 상세페이지 UX/UI 전문가입니다.
+당신은 이커머스 상세페이지 Eye-Tracking 전문가입니다.
 이미지 크기: {api_width}px (가로) × {api_height}px (세로)
 
 **중요: 모든 출력은 반드시 한글로 작성하세요.**
 
-**작업: 시선 분석 및 이탈 위험 평가**
+**작업: 실제 사용자 시선 흐름 분석**
 
-고객의 시선이 머무는 모든 요소를 위에서 아래로 순서대로 찾으세요.
-- 최소 30개 이상의 포인트를 찾아주세요.
-- 텍스트, 이미지, 아이콘, 배지 등 모든 시각 요소를 포함하세요.
+1. **시선 패턴 분석**: 웹페이지에서 사용자의 시선은 일직선으로 움직이지 않습니다.
+   - F패턴: 상단 가로 → 아래로 이동 → 다시 가로 스캔
+   - Z패턴: 좌상단 → 우상단 → 대각선 → 좌하단 → 우하단
+   - 지그재그: 좌우로 번갈아가며 내려감
+   
+2. **좌표 반환 규칙 (0-1000 정규화)**:
+   - x: 0 = 왼쪽 끝, 500 = 중앙, 1000 = 오른쪽 끝
+   - y: 0 = 위쪽 끝, 1000 = 아래쪽 끝
+   - **중요**: x 좌표는 실제 요소의 위치에 따라 다양하게 분포해야 합니다 (왼쪽 정렬=100~300, 중앙=400~600, 오른쪽=700~900)
 
-**좌표는 0-1000 범위로 정규화하여 반환하세요.**
-- x: 0 = 왼쪽 끝, 1000 = 오른쪽 끝
-- y: 0 = 위쪽 끝, 1000 = 아래쪽 끝
+3. **집중도 점수 (score) 엄격한 기준**:
+   - 0.8-1.0: 상위 10% - 대형 헤드라인, 핵심 CTA 버튼, 강렬한 시각 요소만
+   - 0.5-0.79: 상위 40% - 주요 텍스트, 제품 이미지, 가격 정보
+   - 0.2-0.49: 일반적인 콘텐츠, 보조 텍스트, 부수적 이미지
+   - 0.0-0.19: 집중도 낮음 - 빈 공간, 반복 패턴, 읽기 어려운 작은 텍스트
+   
+4. **이탈 위험도 엄격한 기준**:
+   - High (최대 20%): 심각한 UX 문제 - 읽기 불가능한 텍스트, 혼란스러운 레이아웃, 신뢰 저하 요소, 과도한 빈 공간
+   - Medium (약 30%): 개선 필요 - 가독성 문제, 집중 분산, 약한 시각적 계층
+   - Low (약 50%): 양호 - 자연스러운 흐름, 명확한 정보 전달
 
-**이탈 위험도 기준:**
-- High: 핵심 정보가 불명확하거나 신뢰를 해치는 요소
-- Medium: 가독성에 약간의 문제가 있거나 집중도가 분산됨
-- Low: 자연스럽게 스크롤하며 넘어가는 일반적인 콘텐츠
+5. **필수**: 최소 25개 이상의 포인트를 실제 시각 요소 위치에 정확히 배치하세요.
 
 JSON 응답:
 {{
     "points": [
         {{
-            "x": 500,
+            "x": 150,
             "y": 50,
-            "score": 0.9,
-            "label": "메인 카피",
+            "score": 0.85,
+            "label": "브랜드 로고",
+            "type": "image",
+            "drop_off_risk": "Low",
+            "drop_off_reason": ""
+        }},
+        {{
+            "x": 500,
+            "y": 120,
+            "score": 0.95,
+            "label": "메인 헤드라인",
             "type": "text",
             "drop_off_risk": "Low",
             "drop_off_reason": ""
+        }},
+        {{
+            "x": 800,
+            "y": 200,
+            "score": 0.4,
+            "label": "서브 텍스트",
+            "type": "text",
+            "drop_off_risk": "Medium",
+            "drop_off_reason": "작은 폰트 크기로 가독성 저하"
         }}
     ],
     "analysis": {{
         "title": "분석 제목",
         "category": "카테고리",
-        "score": 75,
-        "flow_analysis": "시선 흐름 분석 내용",
-        "issues": ["문제점1", "문제점2"],
+        "score": 65,
+        "flow_analysis": "시선 흐름 분석 (F패턴/Z패턴 등 언급)",
+        "issues": ["구체적 문제점1", "구체적 문제점2"],
         "suggestions": ["개선안1", "개선안2"]
     }}
 }}
@@ -307,15 +341,50 @@ JSON 응답:
         
         logger.info(f"Gemini returned {len(points)} points")
         
-        for pt in points:
+        for i, pt in enumerate(points):
+            pt['id'] = f"pt_{i}"
             pt['x'] = max(0, min(1000, int(pt.get('x', 0))))
             pt['y'] = max(0, min(1000, int(pt.get('y', 0))))
+            pt['px_x'] = int((pt['x'] / 1000) * target_width)
+            pt['px_y'] = int((pt['y'] / 1000) * target_height)
             if 'score' not in pt:
                 pt['score'] = 0.5
             if 'drop_off_risk' not in pt:
                 pt['drop_off_risk'] = 'Low'
         
-        heatmap_img, filtered_points = generate_heatmap_pillow(
+        if len(points) > 0:
+            sorted_indices = sorted(range(len(points)), key=lambda i: points[i].get('score', 0), reverse=True)
+            n = len(points)
+            
+            for rank, idx in enumerate(sorted_indices):
+                percentile = rank / n
+                if percentile < 0.10:
+                    new_score = 0.80 + (1 - percentile / 0.10) * 0.15
+                elif percentile < 0.40:
+                    new_score = 0.50 + (1 - (percentile - 0.10) / 0.30) * 0.29
+                elif percentile < 0.70:
+                    new_score = 0.20 + (1 - (percentile - 0.40) / 0.30) * 0.29
+                else:
+                    new_score = 0.05 + (1 - (percentile - 0.70) / 0.30) * 0.14
+                points[idx]['score'] = max(0.05, min(0.95, new_score))
+            
+            high_points = [pt for pt in points if pt.get('drop_off_risk') == 'High']
+            high_points.sort(key=lambda p: p['score'], reverse=True)
+            
+            max_high = max(1, int(n * 0.20))
+            for i, pt in enumerate(high_points):
+                if i >= max_high:
+                    pt['drop_off_risk'] = 'Medium'
+            
+            medium_points = [pt for pt in points if pt.get('drop_off_risk') == 'Medium']
+            max_medium = max(1, int(n * 0.35))
+            if len(medium_points) > max_medium:
+                medium_points.sort(key=lambda p: p['score'], reverse=True)
+                for i, pt in enumerate(medium_points):
+                    if i >= max_medium:
+                        pt['drop_off_risk'] = 'Low'
+        
+        heatmap_img = generate_heatmap_pillow(
             resized_image, points, target_width, target_height
         )
         
@@ -325,7 +394,7 @@ JSON 응답:
         
         result = {
             "heatmap_image": f"data:image/png;base64,{heatmap_base64}",
-            "saliency_points": filtered_points,
+            "saliency_points": points,
             "analysis": analysis,
             "image_width": target_width,
             "image_height": target_height
