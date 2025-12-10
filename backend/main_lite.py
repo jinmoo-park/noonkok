@@ -11,8 +11,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from PIL import Image, ImageDraw, ImageFont
-from google import genai
-from google.genai import types
+from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -30,13 +29,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-def get_gemini_client():
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        logger.warning("GEMINI_API_KEY not found in env.")
-    return genai.Client(api_key=api_key)
+def get_openai_client():
+    return OpenAI(
+        api_key=os.environ.get("AI_INTEGRATIONS_OPENAI_API_KEY"),
+        base_url=os.environ.get("AI_INTEGRATIONS_OPENAI_BASE_URL")
+    )
 
-async def call_gemini_with_retry(client, model, contents, config, max_retries=3, initial_delay=2):
+async def call_openai_with_retry(client, model, messages, max_retries=3, initial_delay=2):
     delay = initial_delay
     
     for attempt in range(max_retries):
@@ -45,10 +44,11 @@ async def call_gemini_with_retry(client, model, contents, config, max_retries=3,
             executor = ThreadPoolExecutor(max_workers=1)
             
             def _call():
-                return client.models.generate_content(
+                return client.chat.completions.create(
                     model=model,
-                    contents=contents,
-                    config=config
+                    messages=messages,
+                    temperature=0.0,
+                    response_format={"type": "json_object"}
                 )
             
             response = await loop.run_in_executor(executor, _call)
@@ -56,16 +56,16 @@ async def call_gemini_with_retry(client, model, contents, config, max_retries=3,
             
         except Exception as e:
             error_message = str(e)
-            is_overload = '503' in error_message or 'overloaded' in error_message.lower()
+            is_overload = '503' in error_message or 'overloaded' in error_message.lower() or '429' in error_message
             
             if is_overload and attempt < max_retries - 1:
                 wait_time = delay * (2 ** attempt)
-                logger.warning(f"Gemini API overloaded. Retrying in {wait_time}s... ({attempt + 1}/{max_retries})")
+                logger.warning(f"OpenAI API overloaded. Retrying in {wait_time}s... ({attempt + 1}/{max_retries})")
                 await asyncio.sleep(wait_time)
                 continue
             raise
     
-    raise Exception("Gemini API call failed")
+    raise Exception("OpenAI API call failed")
 
 def extract_json_from_text(text):
     try:
@@ -217,7 +217,7 @@ async def health_check():
 @app.post("/analyze")
 async def analyze_image(file: UploadFile = File(...)):
     try:
-        client = get_gemini_client()
+        client = get_openai_client()
         
         contents = await file.read()
         pil_image = Image.open(io.BytesIO(contents)).convert("RGB")
@@ -301,22 +301,35 @@ JSON 응답:
 }}
 """
         
-        response = await call_gemini_with_retry(
+        img_base64 = base64.b64encode(img_bytes).decode('utf-8')
+        
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{img_base64}"
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": analysis_prompt
+                    }
+                ]
+            }
+        ]
+        
+        response = await call_openai_with_retry(
             client=client,
-            model="gemini-3-pro-preview",
-            contents=[
-                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
-                analysis_prompt
-            ],
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                response_mime_type="application/json"
-            ),
+            model="gpt-5-mini",
+            messages=messages,
             max_retries=3,
             initial_delay=2
         )
         
-        result_data = extract_json_from_text(response.text)
+        result_data = extract_json_from_text(response.choices[0].message.content)
         points = result_data.get("points", [])
         analysis = result_data.get("analysis", {})
         
@@ -324,8 +337,8 @@ JSON 응답:
         logger.info("COORDINATE DEBUG LOG")
         logger.info(f"1. Original image size: {original_width}x{original_height}")
         logger.info(f"2. Target size (750px width): {target_width}x{target_height}")
-        logger.info(f"3. API image size (sent to Gemini): {api_width}x{api_height}")
-        logger.info(f"4. Gemini returned {len(points)} points")
+        logger.info(f"3. API image size (sent to GPT): {api_width}x{api_height}")
+        logger.info(f"4. GPT returned {len(points)} points")
         
         if len(points) > 0:
             raw_x_values = [pt.get('x', 0) for pt in points]
