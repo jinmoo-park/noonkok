@@ -46,7 +46,6 @@ async def call_openai_with_retry(client, model, messages, max_retries=3, initial
                 return client.chat.completions.create(
                     model=model,
                     messages=messages,
-                    temperature=0.0,
                     response_format={"type": "json_object"}
                 )
             
