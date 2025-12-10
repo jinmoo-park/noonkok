@@ -18,14 +18,6 @@ const nextConfig = {
     '127.0.0.1',
     'localhost',
   ],
-  async rewrites() {
-    return [
-      {
-        source: '/api/:path*',
-        destination: 'http://localhost:8080/:path*',
-      },
-    ];
-  },
 };
 
 module.exports = nextConfig;
