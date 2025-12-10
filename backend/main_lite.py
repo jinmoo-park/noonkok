@@ -121,13 +121,20 @@ def generate_heatmap_pillow(pil_image, points, image_width, image_height):
     heatmap = np.power(heatmap, 2)
     heatmap_uint8 = (heatmap * 255).astype(np.uint8)
     
-    stepped = np.zeros_like(heatmap_uint8)
-    stepped[heatmap_uint8 < 50] = 0
-    stepped[(heatmap_uint8 >= 50) & (heatmap_uint8 < 180)] = 100
-    stepped[heatmap_uint8 >= 180] = 255
+    heatmap_overlay = np.zeros((height, width, 4), dtype=np.uint8)
     
-    heatmap_rgb = np.stack([stepped, stepped, stepped], axis=-1)
-    heatmap_img = Image.fromarray(heatmap_rgb, mode="RGB")
+    low_mask = heatmap_uint8 < 50
+    mid_mask = (heatmap_uint8 >= 50) & (heatmap_uint8 < 180)
+    high_mask = heatmap_uint8 >= 180
+    
+    heatmap_overlay[high_mask] = [255, 255, 255, 180]
+    heatmap_overlay[mid_mask] = [200, 200, 200, 120]
+    
+    overlay_img = Image.fromarray(heatmap_overlay, mode="RGBA")
+    base_img = pil_image.convert("RGBA")
+    
+    result_img = Image.alpha_composite(base_img, overlay_img)
+    heatmap_img = result_img.convert("RGB")
     draw = ImageDraw.Draw(heatmap_img)
     
     CIRCLE_RADIUS = 20
