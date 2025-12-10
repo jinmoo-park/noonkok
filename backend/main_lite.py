@@ -303,7 +303,7 @@ JSON 응답:
         
         response = await call_gemini_with_retry(
             client=client,
-            model="gemini-3-pro-preview-11-2025",
+            model="gemini-3-pro-preview",
             contents=[
                 types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
                 analysis_prompt
