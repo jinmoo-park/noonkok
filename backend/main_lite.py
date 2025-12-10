@@ -31,8 +31,7 @@ app.add_middleware(
 
 def get_openai_client():
     return OpenAI(
-        api_key=os.environ.get("AI_INTEGRATIONS_OPENAI_API_KEY"),
-        base_url=os.environ.get("AI_INTEGRATIONS_OPENAI_BASE_URL")
+        api_key=os.environ.get("OPENAI_API_KEY")
     )
 
 async def call_openai_with_retry(client, model, messages, max_retries=3, initial_delay=2):
