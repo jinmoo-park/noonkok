@@ -225,16 +225,21 @@ async def analyze_chunk(client, chunk_img, chunk_index, chunk_y_offset, chunk_he
     y_end = int(chunk_end_ratio * 1000)
     
     analysis_prompt = f"""
-이커머스 상세페이지 시선 분석 (청크 {chunk_index + 1}). 한글로 응답하세요.
+이커머스 상세페이지 Eye-Tracking 분석. 한글로 응답하세요.
 
-이 이미지는 전체 페이지의 일부분입니다.
-- 이 청크의 Y 범위: {y_start}~{y_end} (전체 기준 0-1000)
+**핵심 요소만 분석하세요** (일반적인 디자인 요소는 제외):
+- 분석할 요소: 메인 헤드라인, CTA 버튼, 가격, 핵심 제품 이미지, 프로모션 배너
+- 제외할 요소: 일반 텍스트, 장식 요소, 반복 패턴, 아이콘, 작은 로고
 
-좌표: 0-1000 정규화 (x: 0=왼쪽, 1000=오른쪽 / y: 이 청크 내에서 0=위, 1000=아래)
-최소 10개 포인트를 찾아 시선 순서대로 배치하세요.
+**이탈 위험은 심각한 UX 문제만 지적**:
+- High: 읽기 불가능한 텍스트, 혼란스러운 레이아웃, 과도한 빈 공간
+- Medium: 시선 흐름 단절, 정보 과부하
+- Low: 대부분의 정상적인 요소
 
-JSON 응답:
-{{"points": [{{"x": 500, "y": 100, "score": 0.8, "label": "요소명", "type": "text", "drop_off_risk": "Low", "drop_off_reason": ""}}]}}
+좌표: 0-1000 정규화 (x: 0=왼쪽, 1000=오른쪽 / y: 이 이미지 내에서 0=위, 1000=아래)
+**5~8개의 핵심 포인트만** 찾아주세요.
+
+JSON: {{"points": [{{"x": 500, "y": 100, "score": 0.8, "label": "요소명", "type": "text", "drop_off_risk": "Low", "drop_off_reason": ""}}]}}
 """
     
     messages = [
