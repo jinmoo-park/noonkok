@@ -54,3 +54,8 @@ externalPort = 80
 [[ports]]
 localPort = 8080
 externalPort = 8080
+
+[deployment]
+deploymentTarget = "autoscale"
+run = ["bash", "-c", "cd backend && python main_lite.py & npm start"]
+build = ["npm", "run", "build"]
