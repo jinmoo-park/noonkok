@@ -219,11 +219,19 @@ export default function Home() {
     const formData = new FormData();
     formData.append("file", file);
 
+    let progressInterval: NodeJS.Timeout | null = null;
+
     try {
-      // API URL: use /api proxy in development, or NEXT_PUBLIC_API_URL in production
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || "/api";
       console.log("API URL:", apiUrl);
       console.log("Sending request to:", `${apiUrl}/analyze`);
+      
+      progressInterval = setInterval(() => {
+        setProgress(prev => {
+          if (prev < 90) return prev + 2;
+          return prev;
+        });
+      }, 500);
       
       const response = await fetch(`${apiUrl}/analyze`, {
         method: "POST",
@@ -235,246 +243,38 @@ export default function Home() {
       if (!response.ok) {
         const errorText = await response.text();
         console.error("API Error:", errorText);
-        throw new Error(`Analysis failed: ${response.status} ${response.statusText}\n${errorText}`);
+        throw new Error(`분석 실패: ${response.status} ${response.statusText}`);
       }
 
-      // SSE 스트림 읽기
-      const reader = response.body?.getReader();
-      const decoder = new TextDecoder();
-
-      if (!reader) throw new Error("No response body");
-
-      let buffer = '';
-      let resultData = null;
-      let progressInterval: NodeJS.Timeout | null = null;
-      let currentProgress = 0;
-      let pendingSteps: Array<{step: string, maxProgress: number}> = [];
-      let isAnimating = false;
-
-      const startProgressAnimation = async (start: number, end: number) => {
-        return new Promise<void>((resolve) => {
-          // 이전 인터벌 클리어
-          if (progressInterval) {
-            clearInterval(progressInterval);
-          }
-          
-          currentProgress = start;
-          setProgress(start);
-          isAnimating = true;
-
-          // 1%씩 증가하는 인터벌 설정 (1500ms마다)
-          progressInterval = setInterval(() => {
-            if (currentProgress < end) {
-              currentProgress += 1;
-              setProgress(currentProgress);
-            } else {
-              if (progressInterval) {
-                clearInterval(progressInterval);
-                progressInterval = null;
-              }
-              isAnimating = false;
-              resolve();
-            }
-          }, 1500);
-        });
-      };
-
-      const processNextStep = async () => {
-        if (pendingSteps.length > 0 && !isAnimating) {
-          const nextStep = pendingSteps.shift();
-          if (nextStep) {
-            await startProgressAnimation(currentProgress, nextStep.maxProgress);
-            // 다음 단계 처리
-            processNextStep();
-          }
-        }
-      };
-
-      // 타임아웃 설정 (10분)
-      const timeout = setTimeout(() => {
-        reader.cancel();
-        throw new Error("요청 시간이 초과되었습니다. 이미지가 너무 크거나 서버 처리에 시간이 오래 걸리고 있습니다.");
-      }, 600000); // 10분
+      const resultData = await response.json();
       
-      try {
-        let chunkCount = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          chunkCount++;
-          console.log(`Chunk ${chunkCount} read, done: ${done}, value length: ${value ? value.length : 0}`);
-          
-          if (done) {
-            console.log("Stream ended. Total chunks:", chunkCount);
-            console.log("Remaining buffer:", buffer.substring(0, 200));
-            
-            // 스트림이 끝났을 때 남은 버퍼 처리
-            if (buffer.trim()) {
-              console.log("Processing remaining buffer after stream end...");
-              const lines = buffer.split('\n');
-              for (const line of lines) {
-                if (line.trim() && line.startsWith('data: ')) {
-                  try {
-                    const data = JSON.parse(line.slice(6));
-                    
-                    // 에러 처리
-                    if (data.error) {
-                      console.error("Backend error:", data.error);
-                      throw new Error(`백엔드 오류: ${data.error}`);
-                    }
-                    
-                    if (data.step && data.progress !== undefined) {
-                      const step = data.step;
-                      console.log(`Progress update (final): ${step} (${data.progress}%)`);
-                      
-                      // 구간별 최대값 설정
-                      let maxProgress = 5;
-                      if (step === '모델 로딩 중') {
-                        maxProgress = 5;
-                      } else if (step === '이미지 분할 처리 중') {
-                        maxProgress = 50;
-                      } else if (step === '이미지 요소 인식 중') {
-                        maxProgress = 85;
-                      } else if (step === 'AI 시선 분석 중') {
-                        maxProgress = 95;
-                      } else if (step === '결과 리포트 생성 중' || step === '완료') {
-                        maxProgress = 100;
-                      }
-                      
-                      // 대기열에 추가
-                      pendingSteps.push({ step, maxProgress });
-                      // 다음 단계 처리 시작
-                      processNextStep();
-                    }
-                    
-                    if (data.result) {
-                      console.log("✅ Result received in final buffer! Keys:", Object.keys(data.result));
-                      console.log("Result preview:", {
-                        hasHeatmap: !!data.result.heatmap_image,
-                        pointsCount: data.result.saliency_points?.length || 0,
-                        hasAnalysis: !!data.result.analysis
-                      });
-                      // 인터벌 클리어
-                      if (progressInterval) {
-                        clearInterval(progressInterval);
-                        progressInterval = null;
-                      }
-                      // 마지막으로 100%까지 애니메이션
-                      if (currentProgress < 100) {
-                        await startProgressAnimation(currentProgress, 100);
-                      } else {
-                        setProgress(100);
-                      }
-                      resultData = data.result;
-                    }
-                  } catch (e) {
-                    console.error('Failed to parse SSE data in final buffer:', e, 'Line:', line);
-                  }
-                }
-              }
-            }
-            
-            break;
-          }
+      console.log("Result received:", {
+        hasHeatmap: !!resultData.heatmap_image,
+        pointsCount: resultData.saliency_points?.length || 0,
+        hasAnalysis: !!resultData.analysis
+      });
 
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          console.log(`Received ${lines.length} lines, buffer length: ${buffer.length}`);
-          
-          for (const line of lines) {
-            // 모든 라인 로깅 (빈 라인 제외)
-            if (line.trim()) {
-              console.log("Raw line:", line.substring(0, 100)); // 처음 100자만
-            }
-            
-            if (line.startsWith('data: ')) {
-              try {
-                const data = JSON.parse(line.slice(6));
-                
-                // 에러 처리
-                if (data.error) {
-                  console.error("Backend error:", data.error);
-                  throw new Error(`백엔드 오류: ${data.error}`);
-                }
-                
-                if (data.step && data.progress !== undefined) {
-                  const step = data.step;
-                  console.log(`Progress update: ${step} (${data.progress}%)`);
-                  
-                  // 구간별 최대값 설정
-                  let maxProgress = 5;
-                  if (step === '모델 로딩 중') {
-                    maxProgress = 5;
-                  } else if (step === '이미지 분할 처리 중') {
-                    maxProgress = 50;
-                  } else if (step === '이미지 요소 인식 중') {
-                    maxProgress = 85;
-                  } else if (step === 'AI 시선 분석 중') {
-                    maxProgress = 95;
-                  } else if (step === '결과 리포트 생성 중' || step === '완료') {
-                    maxProgress = 100;
-                  }
-                  
-                  // 대기열에 추가
-                  pendingSteps.push({ step, maxProgress });
-                  // 다음 단계 처리 시작
-                  processNextStep();
-                }
-                
-                if (data.result) {
-                  console.log("✅ Result received! Keys:", Object.keys(data.result));
-                  console.log("Result preview:", {
-                    hasHeatmap: !!data.result.heatmap_image,
-                    pointsCount: data.result.saliency_points?.length || 0,
-                    hasAnalysis: !!data.result.analysis
-                  });
-                  // 인터벌 클리어
-                  if (progressInterval) {
-                    clearInterval(progressInterval);
-                    progressInterval = null;
-                  }
-                  // 마지막으로 100%까지 애니메이션
-                  if (currentProgress < 100) {
-                    await startProgressAnimation(currentProgress, 100);
-                  } else {
-                    setProgress(100);
-                  }
-                  resultData = data.result;
-                } else {
-                  // result가 없어도 데이터는 받았음을 로깅
-                  console.log("Data received but no result field:", Object.keys(data));
-                }
-              } catch (e) {
-                console.error('Failed to parse SSE data:', e, 'Line:', line);
-              }
-            }
-          }
-        }
-      } finally {
-        clearTimeout(timeout);
-      }
-
-      // 인터벌 클리어
       if (progressInterval) {
         clearInterval(progressInterval);
       }
-
-      // 최종 결과 처리
-      if (resultData) {
+      setProgress(100);
+      
+      setTimeout(() => {
         setResult(resultData);
         setViewMode('heatmap');
         setIsAnalyzing(false);
-      } else {
-        throw new Error("결과를 받지 못했습니다. 스트림이 중간에 끊겼을 수 있습니다. 백엔드 로그를 확인해주세요.");
-      }
+      }, 300);
 
     } catch (error) {
       console.error("Full error:", error);
       const errorMessage = error instanceof Error ? error.message : String(error);
       console.error("Error message:", errorMessage);
-      alert(`Error analyzing image: ${errorMessage}`);
+      alert(`이미지 분석 오류: ${errorMessage}`);
       setIsAnalyzing(false);
+    } finally {
+      if (progressInterval) {
+        clearInterval(progressInterval);
+      }
     }
   };
 

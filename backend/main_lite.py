@@ -9,7 +9,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
 from google.genai import types
@@ -81,9 +81,6 @@ def extract_json_from_text(text):
     except:
         return {}
 
-def send_progress(step: str, progress: int):
-    return f"data: {json.dumps({'step': step, 'progress': progress})}\n\n"
-
 def generate_gaussian_kernel(size, sigma):
     x = np.arange(0, size, 1, float)
     y = x[:, np.newaxis]
@@ -91,10 +88,6 @@ def generate_gaussian_kernel(size, sigma):
     return np.exp(-((x - x0) ** 2 + (y - y0) ** 2) / (2 * sigma ** 2))
 
 def generate_heatmap_pillow(pil_image, points, image_width, image_height):
-    """
-    Pillow + NumPy로 히트맵 생성 (OpenCV 없이)
-    points: 0-1000 정규화된 좌표
-    """
     img_array = np.array(pil_image.convert("RGB"))
     height, width = img_array.shape[:2]
     
@@ -210,42 +203,38 @@ async def health_check():
 
 @app.post("/analyze")
 async def analyze_image(file: UploadFile = File(...)):
-    async def generate():
-        try:
-            client = get_gemini_client()
-            
-            yield send_progress("모델 로딩 중", 5)
-            contents = await file.read()
-            pil_image = Image.open(io.BytesIO(contents)).convert("RGB")
-            
-            original_width, original_height = pil_image.size
-            logger.info(f"Original image: {original_width}x{original_height}")
-            
-            target_width = 750
-            scale_ratio = target_width / original_width
-            target_height = int(original_height * scale_ratio)
-            
-            MAX_HEIGHT = 4000
-            if target_height > MAX_HEIGHT:
-                api_scale = MAX_HEIGHT / target_height
-                api_width = int(target_width * api_scale)
-                api_height = MAX_HEIGHT
-            else:
-                api_width = target_width
-                api_height = target_height
-            
-            resized_image = pil_image.resize((target_width, target_height), Image.LANCZOS)
-            api_image = pil_image.resize((api_width, api_height), Image.LANCZOS)
-            
-            img_buffer = io.BytesIO()
-            api_image.save(img_buffer, format="JPEG", quality=85)
-            img_bytes = img_buffer.getvalue()
-            
-            logger.info(f"Resized: {target_width}x{target_height}, API: {api_width}x{api_height}, Size: {len(img_bytes)/1024:.1f}KB")
-            
-            yield send_progress("이미지 분할 처리 중", 20)
-            
-            analysis_prompt = f"""
+    try:
+        client = get_gemini_client()
+        
+        contents = await file.read()
+        pil_image = Image.open(io.BytesIO(contents)).convert("RGB")
+        
+        original_width, original_height = pil_image.size
+        logger.info(f"Original image: {original_width}x{original_height}")
+        
+        target_width = 750
+        scale_ratio = target_width / original_width
+        target_height = int(original_height * scale_ratio)
+        
+        MAX_HEIGHT = 4000
+        if target_height > MAX_HEIGHT:
+            api_scale = MAX_HEIGHT / target_height
+            api_width = int(target_width * api_scale)
+            api_height = MAX_HEIGHT
+        else:
+            api_width = target_width
+            api_height = target_height
+        
+        resized_image = pil_image.resize((target_width, target_height), Image.LANCZOS)
+        api_image = pil_image.resize((api_width, api_height), Image.LANCZOS)
+        
+        img_buffer = io.BytesIO()
+        api_image.save(img_buffer, format="JPEG", quality=85)
+        img_bytes = img_buffer.getvalue()
+        
+        logger.info(f"Resized: {target_width}x{target_height}, API: {api_width}x{api_height}, Size: {len(img_bytes)/1024:.1f}KB")
+        
+        analysis_prompt = f"""
 당신은 이커머스 상세페이지 UX/UI 전문가입니다.
 이미지 크기: {api_width}px (가로) × {api_height}px (세로)
 
@@ -289,77 +278,58 @@ JSON 응답:
     }}
 }}
 """
-            
-            yield send_progress("이미지 요소 인식 중", 40)
-            
-            response = await call_gemini_with_retry(
-                client=client,
-                model="gemini-2.5-flash",
-                contents=[
-                    types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
-                    analysis_prompt
-                ],
-                config=types.GenerateContentConfig(
-                    temperature=0.0,
-                    response_mime_type="application/json"
-                ),
-                max_retries=3,
-                initial_delay=2
-            )
-            
-            yield send_progress("AI 시선 분석 중", 70)
-            
-            result_data = extract_json_from_text(response.text)
-            points = result_data.get("points", [])
-            analysis = result_data.get("analysis", {})
-            
-            logger.info(f"Gemini returned {len(points)} points")
-            
-            for pt in points:
-                pt['x'] = max(0, min(1000, int(pt.get('x', 0))))
-                pt['y'] = max(0, min(1000, int(pt.get('y', 0))))
-                if 'score' not in pt:
-                    pt['score'] = 0.5
-                if 'drop_off_risk' not in pt:
-                    pt['drop_off_risk'] = 'Low'
-            
-            yield send_progress("결과 리포트 생성 중", 85)
-            
-            heatmap_img, filtered_points = generate_heatmap_pillow(
-                resized_image, points, target_width, target_height
-            )
-            
-            heatmap_buffer = io.BytesIO()
-            heatmap_img.save(heatmap_buffer, format="PNG")
-            heatmap_base64 = base64.b64encode(heatmap_buffer.getvalue()).decode()
-            
-            yield send_progress("완료", 100)
-            
-            result = {
-                "heatmap_image": heatmap_base64,
-                "saliency_points": filtered_points,
-                "analysis": analysis,
-                "image_width": target_width,
-                "image_height": target_height
-            }
-            
-            yield f"data: {json.dumps({'result': result})}\n\n"
-            
-        except Exception as e:
-            logger.error(f"Analysis error: {e}")
-            traceback.print_exc()
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
-    
-    return StreamingResponse(
-        generate(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-            "Transfer-Encoding": "chunked",
+        
+        response = await call_gemini_with_retry(
+            client=client,
+            model="gemini-2.5-flash",
+            contents=[
+                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                analysis_prompt
+            ],
+            config=types.GenerateContentConfig(
+                temperature=0.0,
+                response_mime_type="application/json"
+            ),
+            max_retries=3,
+            initial_delay=2
+        )
+        
+        result_data = extract_json_from_text(response.text)
+        points = result_data.get("points", [])
+        analysis = result_data.get("analysis", {})
+        
+        logger.info(f"Gemini returned {len(points)} points")
+        
+        for pt in points:
+            pt['x'] = max(0, min(1000, int(pt.get('x', 0))))
+            pt['y'] = max(0, min(1000, int(pt.get('y', 0))))
+            if 'score' not in pt:
+                pt['score'] = 0.5
+            if 'drop_off_risk' not in pt:
+                pt['drop_off_risk'] = 'Low'
+        
+        heatmap_img, filtered_points = generate_heatmap_pillow(
+            resized_image, points, target_width, target_height
+        )
+        
+        heatmap_buffer = io.BytesIO()
+        heatmap_img.save(heatmap_buffer, format="PNG")
+        heatmap_base64 = base64.b64encode(heatmap_buffer.getvalue()).decode()
+        
+        result = {
+            "heatmap_image": heatmap_base64,
+            "saliency_points": filtered_points,
+            "analysis": analysis,
+            "image_width": target_width,
+            "image_height": target_height
         }
-    )
+        
+        return JSONResponse(content=result)
+        
+    except Exception as e:
+        logger.error(f"Analysis error: {e}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
 
 if __name__ == "__main__":
     import uvicorn
