@@ -230,10 +230,13 @@ async def analyze_image(file: UploadFile = File(...)):
         target_height = int(original_height * scale_ratio)
         
         MAX_HEIGHT = 4000
+        MIN_WIDTH = 500
         if target_height > MAX_HEIGHT:
             api_scale = MAX_HEIGHT / target_height
-            api_width = int(target_width * api_scale)
-            api_height = MAX_HEIGHT
+            api_width = max(MIN_WIDTH, int(target_width * api_scale))
+            api_height = int(target_height * (api_width / target_width))
+            if api_height > MAX_HEIGHT:
+                api_height = MAX_HEIGHT
         else:
             api_width = target_width
             api_height = target_height
@@ -248,35 +251,13 @@ async def analyze_image(file: UploadFile = File(...)):
         logger.info(f"Resized: {target_width}x{target_height}, API: {api_width}x{api_height}, Size: {len(img_bytes)/1024:.1f}KB")
         
         analysis_prompt = f"""
-당신은 이커머스 상세페이지 Eye-Tracking 전문가입니다.
-이미지 크기: {api_width}px (가로) × {api_height}px (세로)
+이커머스 상세페이지 시선 분석. 한글로 응답하세요.
 
-**중요: 모든 출력은 반드시 한글로 작성하세요.**
+좌표: 0-1000 정규화 (x: 0=왼쪽, 1000=오른쪽 / y: 0=위, 1000=아래)
+x좌표는 요소 위치에 따라 다양하게: 왼쪽=100~300, 중앙=400~600, 오른쪽=700~900
 
-**작업: 실제 사용자 시선 흐름 분석**
-
-1. **시선 패턴 분석**: 웹페이지에서 사용자의 시선은 일직선으로 움직이지 않습니다.
-   - F패턴: 상단 가로 → 아래로 이동 → 다시 가로 스캔
-   - Z패턴: 좌상단 → 우상단 → 대각선 → 좌하단 → 우하단
-   - 지그재그: 좌우로 번갈아가며 내려감
-   
-2. **좌표 반환 규칙 (0-1000 정규화)**:
-   - x: 0 = 왼쪽 끝, 500 = 중앙, 1000 = 오른쪽 끝
-   - y: 0 = 위쪽 끝, 1000 = 아래쪽 끝
-   - **중요**: x 좌표는 실제 요소의 위치에 따라 다양하게 분포해야 합니다 (왼쪽 정렬=100~300, 중앙=400~600, 오른쪽=700~900)
-
-3. **집중도 점수 (score) 엄격한 기준**:
-   - 0.8-1.0: 상위 10% - 대형 헤드라인, 핵심 CTA 버튼, 강렬한 시각 요소만
-   - 0.5-0.79: 상위 40% - 주요 텍스트, 제품 이미지, 가격 정보
-   - 0.2-0.49: 일반적인 콘텐츠, 보조 텍스트, 부수적 이미지
-   - 0.0-0.19: 집중도 낮음 - 빈 공간, 반복 패턴, 읽기 어려운 작은 텍스트
-   
-4. **이탈 위험도 엄격한 기준**:
-   - High (최대 20%): 심각한 UX 문제 - 읽기 불가능한 텍스트, 혼란스러운 레이아웃, 신뢰 저하 요소, 과도한 빈 공간
-   - Medium (약 30%): 개선 필요 - 가독성 문제, 집중 분산, 약한 시각적 계층
-   - Low (약 50%): 양호 - 자연스러운 흐름, 명확한 정보 전달
-
-5. **필수**: 최소 25개 이상의 포인트를 실제 시각 요소 위치에 정확히 배치하세요.
+최소 30개 포인트를 찾아 시선 순서대로 배치하세요.
+각 포인트: x, y, score(0-1), label, drop_off_risk(High/Medium/Low), drop_off_reason
 
 JSON 응답:
 {{
