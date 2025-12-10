@@ -370,6 +370,9 @@ JSON 응답:
             pt['px_x'] = int((pt['x'] / 1000) * target_width)
             pt['px_y'] = int((pt['y'] / 1000) * target_height)
             
+            if i < 5:
+                logger.info(f"Point {i}: raw({raw_x},{raw_y}) -> norm({pt['x']},{pt['y']}) -> px({pt['px_x']},{pt['px_y']})")
+            
             if 'score' not in pt:
                 pt['score'] = 0.5
             if 'drop_off_risk' not in pt:
