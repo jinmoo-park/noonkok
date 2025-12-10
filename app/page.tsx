@@ -220,8 +220,8 @@ export default function Home() {
     formData.append("file", file);
 
     try {
-      // 백엔드 API URL (환경 변수 또는 기본값)
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
+      // API URL: use /api proxy in development, or NEXT_PUBLIC_API_URL in production
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || "/api";
       console.log("API URL:", apiUrl);
       console.log("Sending request to:", `${apiUrl}/analyze`);
       
