@@ -317,7 +317,7 @@ JSON 응답:
         heatmap_base64 = base64.b64encode(heatmap_buffer.getvalue()).decode()
         
         result = {
-            "heatmap_image": heatmap_base64,
+            "heatmap_image": f"data:image/png;base64,{heatmap_base64}",
             "saliency_points": filtered_points,
             "analysis": analysis,
             "image_width": target_width,
