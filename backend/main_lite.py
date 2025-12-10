@@ -339,14 +339,56 @@ JSON 응답:
         points = result_data.get("points", [])
         analysis = result_data.get("analysis", {})
         
-        logger.info(f"Gemini returned {len(points)} points")
+        logger.info("=" * 60)
+        logger.info("COORDINATE DEBUG LOG")
+        logger.info(f"1. Original image size: {original_width}x{original_height}")
+        logger.info(f"2. Target size (750px width): {target_width}x{target_height}")
+        logger.info(f"3. API image size (sent to Gemini): {api_width}x{api_height}")
+        logger.info(f"4. Gemini returned {len(points)} points")
+        
+        if len(points) > 0:
+            raw_x_values = [pt.get('x', 0) for pt in points]
+            raw_y_values = [pt.get('y', 0) for pt in points]
+            logger.info(f"5. Raw X range: min={min(raw_x_values)}, max={max(raw_x_values)}")
+            logger.info(f"6. Raw Y range: min={min(raw_y_values)}, max={max(raw_y_values)}")
+            
+            max_x = max(raw_x_values) if raw_x_values else 0
+            max_y = max(raw_y_values) if raw_y_values else 0
+            
+            if max_x > 1000 or max_y > 1000:
+                logger.info(f"7. Detected PIXEL coordinates (max > 1000), converting from API size")
+                coord_base = "pixel"
+            elif max_x <= 1 and max_y <= 1:
+                logger.info(f"7. Detected 0-1 NORMALIZED coordinates, converting")
+                coord_base = "normalized_01"
+            else:
+                logger.info(f"7. Detected 0-1000 NORMALIZED coordinates (expected)")
+                coord_base = "normalized_1000"
+        else:
+            coord_base = "normalized_1000"
+        
+        logger.info("=" * 60)
         
         for i, pt in enumerate(points):
             pt['id'] = f"pt_{i}"
-            pt['x'] = max(0, min(1000, int(pt.get('x', 0))))
-            pt['y'] = max(0, min(1000, int(pt.get('y', 0))))
+            raw_x = pt.get('x', 0)
+            raw_y = pt.get('y', 0)
+            
+            if coord_base == "pixel":
+                norm_x = (raw_x / api_width) * 1000
+                norm_y = (raw_y / api_height) * 1000
+            elif coord_base == "normalized_01":
+                norm_x = raw_x * 1000
+                norm_y = raw_y * 1000
+            else:
+                norm_x = raw_x
+                norm_y = raw_y
+            
+            pt['x'] = max(0, min(1000, int(norm_x)))
+            pt['y'] = max(0, min(1000, int(norm_y)))
             pt['px_x'] = int((pt['x'] / 1000) * target_width)
             pt['px_y'] = int((pt['y'] / 1000) * target_height)
+            
             if 'score' not in pt:
                 pt['score'] = 0.5
             if 'drop_off_risk' not in pt:
