@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "unicorn": "^0.0.1",
+    "uvicorn": "^0.0.1-security"
+  }
+}

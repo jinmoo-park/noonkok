@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+python-multipart
+google-genai
+pillow
+opencv-python-headless
+numpy
+python-dotenv
+easyocr
+scipy>=1.11.0
