@@ -124,18 +124,18 @@ def generate_heatmap_pillow(pil_image, points, image_width, image_height):
     base_array = np.array(base_img)
     
     darken_layer = np.zeros((height, width, 4), dtype=np.uint8)
-    darken_alpha = ((1 - heatmap_normalized) * 120).astype(np.uint8)
+    darken_alpha = ((1 - heatmap_normalized) * 200).astype(np.uint8)
     darken_layer[:, :, 3] = darken_alpha
     
     darken_img = Image.fromarray(darken_layer, mode="RGBA")
     result_img = Image.alpha_composite(base_img, darken_img)
     
     highlight_layer = np.zeros((height, width, 4), dtype=np.uint8)
-    high_attention = heatmap_normalized > 0.6
+    high_attention = heatmap_normalized > 0.4
     highlight_layer[high_attention, 0] = 255
     highlight_layer[high_attention, 1] = 255
-    highlight_layer[high_attention, 2] = 200
-    highlight_alpha = (heatmap_normalized * 60).astype(np.uint8)
+    highlight_layer[high_attention, 2] = 150
+    highlight_alpha = (heatmap_normalized * 100).astype(np.uint8)
     highlight_alpha[~high_attention] = 0
     highlight_layer[:, :, 3] = highlight_alpha
     
