@@ -213,6 +213,59 @@ def generate_heatmap_pillow(pil_image, points, image_width, image_height):
 async def health_check():
     return {"status": "ok"}
 
+async def analyze_chunk(client, chunk_img, chunk_index, chunk_y_offset, chunk_height, total_height):
+    """단일 청크 분석"""
+    img_buffer = io.BytesIO()
+    chunk_img.save(img_buffer, format="JPEG", quality=85)
+    img_bytes = img_buffer.getvalue()
+    img_base64 = base64.b64encode(img_bytes).decode('utf-8')
+    
+    chunk_start_ratio = chunk_y_offset / total_height
+    chunk_end_ratio = (chunk_y_offset + chunk_height) / total_height
+    y_start = int(chunk_start_ratio * 1000)
+    y_end = int(chunk_end_ratio * 1000)
+    
+    analysis_prompt = f"""
+이커머스 상세페이지 시선 분석 (청크 {chunk_index + 1}). 한글로 응답하세요.
+
+이 이미지는 전체 페이지의 일부분입니다.
+- 이 청크의 Y 범위: {y_start}~{y_end} (전체 기준 0-1000)
+
+좌표: 0-1000 정규화 (x: 0=왼쪽, 1000=오른쪽 / y: 이 청크 내에서 0=위, 1000=아래)
+최소 10개 포인트를 찾아 시선 순서대로 배치하세요.
+
+JSON 응답:
+{{"points": [{{"x": 500, "y": 100, "score": 0.8, "label": "요소명", "type": "text", "drop_off_risk": "Low", "drop_off_reason": ""}}]}}
+"""
+    
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_base64}"}},
+                {"type": "text", "text": analysis_prompt}
+            ]
+        }
+    ]
+    
+    response = await call_openai_with_retry(
+        client=client,
+        model="gpt-5-mini",
+        messages=messages,
+        max_retries=3,
+        initial_delay=2
+    )
+    
+    result_data = extract_json_from_text(response.choices[0].message.content)
+    points = result_data.get("points", [])
+    
+    for pt in points:
+        chunk_y = pt.get('y', 0)
+        global_y = y_start + (chunk_y / 1000) * (y_end - y_start)
+        pt['y'] = int(global_y)
+    
+    return points
+
 @app.post("/analyze")
 async def analyze_image(file: UploadFile = File(...)):
     try:
@@ -228,162 +281,65 @@ async def analyze_image(file: UploadFile = File(...)):
         scale_ratio = target_width / original_width
         target_height = int(original_height * scale_ratio)
         
-        MAX_HEIGHT = 4000
-        MIN_WIDTH = 500
-        if target_height > MAX_HEIGHT:
-            api_scale = MAX_HEIGHT / target_height
-            api_width = max(MIN_WIDTH, int(target_width * api_scale))
-            api_height = int(target_height * (api_width / target_width))
-            if api_height > MAX_HEIGHT:
-                api_height = MAX_HEIGHT
-        else:
-            api_width = target_width
-            api_height = target_height
-        
         resized_image = pil_image.resize((target_width, target_height), Image.LANCZOS)
-        api_image = pil_image.resize((api_width, api_height), Image.LANCZOS)
         
-        img_buffer = io.BytesIO()
-        api_image.save(img_buffer, format="JPEG", quality=85)
-        img_bytes = img_buffer.getvalue()
+        CHUNK_HEIGHT = 3000
+        OVERLAP = 150
         
-        logger.info(f"Resized: {target_width}x{target_height}, API: {api_width}x{api_height}, Size: {len(img_bytes)/1024:.1f}KB")
+        if target_height <= CHUNK_HEIGHT:
+            chunks = [(resized_image, 0, target_height)]
+            logger.info(f"Single chunk: {target_width}x{target_height}")
+        else:
+            chunks = []
+            y = 0
+            while y < target_height:
+                chunk_end = min(y + CHUNK_HEIGHT, target_height)
+                chunk_img = resized_image.crop((0, y, target_width, chunk_end))
+                chunks.append((chunk_img, y, chunk_end - y))
+                y = chunk_end - OVERLAP if chunk_end < target_height else target_height
+            logger.info(f"Split into {len(chunks)} chunks, target: {target_width}x{target_height}")
         
-        analysis_prompt = f"""
-이커머스 상세페이지 시선 분석. 한글로 응답하세요.
-
-좌표: 0-1000 정규화 (x: 0=왼쪽, 1000=오른쪽 / y: 0=위, 1000=아래)
-x좌표는 요소 위치에 따라 다양하게: 왼쪽=100~300, 중앙=400~600, 오른쪽=700~900
-
-최소 30개 포인트를 찾아 시선 순서대로 배치하세요.
-각 포인트: x, y, score(0-1), label, drop_off_risk(High/Medium/Low), drop_off_reason
-
-JSON 응답:
-{{
-    "points": [
-        {{
-            "x": 150,
-            "y": 50,
-            "score": 0.85,
-            "label": "브랜드 로고",
-            "type": "image",
-            "drop_off_risk": "Low",
-            "drop_off_reason": ""
-        }},
-        {{
-            "x": 500,
-            "y": 120,
-            "score": 0.95,
-            "label": "메인 헤드라인",
-            "type": "text",
-            "drop_off_risk": "Low",
-            "drop_off_reason": ""
-        }},
-        {{
-            "x": 800,
-            "y": 200,
-            "score": 0.4,
-            "label": "서브 텍스트",
-            "type": "text",
-            "drop_off_risk": "Medium",
-            "drop_off_reason": "작은 폰트 크기로 가독성 저하"
-        }}
-    ],
-    "analysis": {{
-        "title": "분석 제목",
-        "category": "카테고리",
-        "score": 65,
-        "flow_analysis": "시선 흐름 분석 (F패턴/Z패턴 등 언급)",
-        "issues": ["구체적 문제점1", "구체적 문제점2"],
-        "suggestions": ["개선안1", "개선안2"]
-    }}
-}}
-"""
+        all_points = []
+        for i, (chunk_img, y_offset, chunk_h) in enumerate(chunks):
+            logger.info(f"Analyzing chunk {i+1}/{len(chunks)}: y_offset={y_offset}, height={chunk_h}")
+            chunk_points = await analyze_chunk(client, chunk_img, i, y_offset, chunk_h, target_height)
+            all_points.extend(chunk_points)
+            logger.info(f"Chunk {i+1} returned {len(chunk_points)} points")
         
-        img_base64 = base64.b64encode(img_bytes).decode('utf-8')
-        
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/jpeg;base64,{img_base64}"
-                        }
-                    },
-                    {
-                        "type": "text",
-                        "text": analysis_prompt
-                    }
-                ]
-            }
-        ]
-        
-        response = await call_openai_with_retry(
-            client=client,
-            model="gpt-5-mini",
-            messages=messages,
-            max_retries=3,
-            initial_delay=2
-        )
-        
-        result_data = extract_json_from_text(response.choices[0].message.content)
-        points = result_data.get("points", [])
-        analysis = result_data.get("analysis", {})
+        points = all_points
+        analysis = {
+            "title": "시선 분석 결과",
+            "category": "상세페이지",
+            "score": 70,
+            "flow_analysis": f"총 {len(chunks)}개 섹션 분석 완료",
+            "issues": [],
+            "suggestions": []
+        }
         
         logger.info("=" * 60)
         logger.info("COORDINATE DEBUG LOG")
         logger.info(f"1. Original image size: {original_width}x{original_height}")
         logger.info(f"2. Target size (750px width): {target_width}x{target_height}")
-        logger.info(f"3. API image size (sent to GPT): {api_width}x{api_height}")
-        logger.info(f"4. GPT returned {len(points)} points")
+        logger.info(f"3. Chunks analyzed: {len(chunks)}")
+        logger.info(f"4. GPT returned {len(points)} total points")
         
         if len(points) > 0:
             raw_x_values = [pt.get('x', 0) for pt in points]
             raw_y_values = [pt.get('y', 0) for pt in points]
-            logger.info(f"5. Raw X range: min={min(raw_x_values)}, max={max(raw_x_values)}")
-            logger.info(f"6. Raw Y range: min={min(raw_y_values)}, max={max(raw_y_values)}")
-            
-            max_x = max(raw_x_values) if raw_x_values else 0
-            max_y = max(raw_y_values) if raw_y_values else 0
-            
-            if max_x > 1000 or max_y > 1000:
-                logger.info(f"7. Detected PIXEL coordinates (max > 1000), converting from API size")
-                coord_base = "pixel"
-            elif max_x <= 1 and max_y <= 1:
-                logger.info(f"7. Detected 0-1 NORMALIZED coordinates, converting")
-                coord_base = "normalized_01"
-            else:
-                logger.info(f"7. Detected 0-1000 NORMALIZED coordinates (expected)")
-                coord_base = "normalized_1000"
-        else:
-            coord_base = "normalized_1000"
+            logger.info(f"5. X range: min={min(raw_x_values)}, max={max(raw_x_values)}")
+            logger.info(f"6. Y range: min={min(raw_y_values)}, max={max(raw_y_values)}")
         
         logger.info("=" * 60)
         
         for i, pt in enumerate(points):
             pt['id'] = f"pt_{i}"
-            raw_x = pt.get('x', 0)
-            raw_y = pt.get('y', 0)
-            
-            if coord_base == "pixel":
-                norm_x = (raw_x / api_width) * 1000
-                norm_y = (raw_y / api_height) * 1000
-            elif coord_base == "normalized_01":
-                norm_x = raw_x * 1000
-                norm_y = raw_y * 1000
-            else:
-                norm_x = raw_x
-                norm_y = raw_y
-            
-            pt['x'] = max(0, min(1000, int(norm_x)))
-            pt['y'] = max(0, min(1000, int(norm_y)))
+            pt['x'] = max(0, min(1000, int(pt.get('x', 0))))
+            pt['y'] = max(0, min(1000, int(pt.get('y', 0))))
             pt['px_x'] = int((pt['x'] / 1000) * target_width)
             pt['px_y'] = int((pt['y'] / 1000) * target_height)
             
             if i < 5:
-                logger.info(f"Point {i}: raw({raw_x},{raw_y}) -> norm({pt['x']},{pt['y']}) -> px({pt['px_x']},{pt['px_y']})")
+                logger.info(f"Point {i}: norm({pt['x']},{pt['y']}) -> px({pt['px_x']},{pt['px_y']})")
             
             if 'score' not in pt:
                 pt['score'] = 0.5
