@@ -70,6 +70,107 @@ const Badge = ({ children, variant = 'default' }: { children: React.ReactNode, v
   );
 };
 
+// Scanpath Overlay Component - CSS absolute positioning으로 점/선 렌더링
+const ScanpathOverlay = ({ 
+  points
+}: { 
+  points: SaliencyPoint[];
+}) => {
+  if (!points || points.length === 0) return null;
+
+  const getRiskColor = (risk?: string) => {
+    switch (risk) {
+      case 'High': return '#ef4444';
+      case 'Medium': return '#f59e0b';
+      case 'Low': return '#22c55e';
+      default: return '#6366f1';
+    }
+  };
+
+  // 0-1000 정규화 좌표를 퍼센트로 변환
+  const toPercent = (val: number) => (val / 10);
+
+  return (
+    <div className="absolute inset-0 w-full h-full pointer-events-none overflow-hidden">
+      {/* Connection lines using SVG */}
+      <svg className="absolute inset-0 w-full h-full" style={{ overflow: 'visible' }}>
+        <defs>
+          {points.map((point, i) => (
+            <marker
+              key={`arrow-${i}`}
+              id={`arrow-marker-${i}`}
+              markerWidth="12"
+              markerHeight="12"
+              refX="8"
+              refY="4"
+              orient="auto"
+            >
+              <path d="M0,0 L0,8 L12,4 z" fill={getRiskColor(point.drop_off_risk)} />
+            </marker>
+          ))}
+        </defs>
+        {points.slice(0, -1).map((point, i) => {
+          const nextPoint = points[i + 1];
+          const color = getRiskColor(point.drop_off_risk);
+          return (
+            <line
+              key={`line-${i}`}
+              x1={`${toPercent(point.x)}%`}
+              y1={`${toPercent(point.y)}%`}
+              x2={`${toPercent(nextPoint.x)}%`}
+              y2={`${toPercent(nextPoint.y)}%`}
+              stroke={color}
+              strokeWidth="4"
+              strokeOpacity="0.9"
+              markerEnd={`url(#arrow-marker-${i})`}
+            />
+          );
+        })}
+      </svg>
+
+      {/* Points with numbers using CSS */}
+      {points.map((point, i) => {
+        const color = getRiskColor(point.drop_off_risk);
+        return (
+          <div
+            key={`point-${i}`}
+            className="absolute flex items-center justify-center"
+            style={{
+              left: `${toPercent(point.x)}%`,
+              top: `${toPercent(point.y)}%`,
+              transform: 'translate(-50%, -50%)',
+            }}
+          >
+            {/* Glow */}
+            <div
+              className="absolute rounded-full"
+              style={{
+                width: 56,
+                height: 56,
+                backgroundColor: color,
+                opacity: 0.4,
+              }}
+            />
+            {/* Main circle */}
+            <div
+              className="relative rounded-full flex items-center justify-center text-white font-bold text-sm border-3 border-white shadow-xl"
+              style={{
+                width: 38,
+                height: 38,
+                backgroundColor: color,
+                borderWidth: 3,
+                boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+              }}
+            >
+              {i + 1}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
 export default function Home() {
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
@@ -228,10 +329,10 @@ export default function Home() {
       
       progressInterval = setInterval(() => {
         setProgress(prev => {
-          if (prev < 90) return prev + 2;
+          if (prev < 99) return prev + 1;
           return prev;
         });
-      }, 500);
+      }, 900);
       
       const response = await fetch(`${apiUrl}/analyze`, {
         method: "POST",
@@ -466,18 +567,34 @@ export default function Home() {
                   </div>
                 </div>
 
-                {/* Image Area - FIX: absolute inset-0 대신 flex-1 w-full h-full 사용 */}
+                {/* Image Area - 원본 이미지 + 히트맵 오버레이 + 스캔패스 구조 */}
                 <div
                   ref={imageContainerRef}
                   className="flex-1 w-full h-full overflow-y-auto overflow-x-auto bg-slate-50/50 scrollbar-hide"
                 >
                   <div className="relative shadow-2xl rounded-lg overflow-hidden bg-white ring-1 ring-slate-200 w-[750px] shrink-0 my-8 mx-auto">
+                    {/* Base Layer: 원본 이미지 (항상 표시) */}
                     <img
-                      src={viewMode === 'heatmap' ? result.heatmap_image : preview!}
-                      alt="Analysis Result"
+                      src={preview!}
+                      alt="Original Image"
                       className="h-auto block w-full"
                       id="analyzed-image"
                     />
+                    
+                    {/* Overlay Layer: 히트맵 (히트맵 모드일 때만 표시) */}
+                    {viewMode === 'heatmap' && result.heatmap_image && (
+                      <img
+                        src={result.heatmap_image}
+                        alt="Heatmap Overlay"
+                        className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                        style={{ opacity: 0.6 }}
+                      />
+                    )}
+                    
+                    {/* Top Layer: 스캔패스 (히트맵 모드일 때 점/선/숫자 표시) */}
+                    {viewMode === 'heatmap' && result.saliency_points && result.saliency_points.length > 0 && (
+                      <ScanpathOverlay points={result.saliency_points} />
+                    )}
                   </div>
                 </div>
               </div>
