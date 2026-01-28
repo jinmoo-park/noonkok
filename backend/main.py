@@ -42,6 +42,17 @@ from image_processor import (
 )
 from coordinate_transformer import get_center_from_box_2d
 
+# Saliency processor는 선택적 의존성 (오류 시 graceful degradation)
+try:
+    from saliency_processor import create_saliency_overlay_image
+    SALIENCY_AVAILABLE = True
+except ImportError as e:
+    safe_print(f"[Warning] Saliency processor를 로드할 수 없습니다: {str(e)}", flush=True)
+    safe_print("[Warning] Saliency map 기능이 비활성화됩니다.", flush=True)
+    SALIENCY_AVAILABLE = False
+    def create_saliency_overlay_image(*args, **kwargs):
+        return None, 0.0
+
 # 환경 변수 로드
 load_dotenv()
 
@@ -208,10 +219,14 @@ def create_analysis_prompt(
 
     return f"""이커머스 상세페이지 이미지를 분석하세요.
 
-좌표: box_2d=[ymin,xmin,ymax,xmax], 0-1000 정규화 좌표 사용
-이미지 크기: {api_width}x{api_height}px
+좌표 규칙 (매우 중요):
+- box_2d=[ymin,xmin,ymax,xmax] 형식, 0-1000 정규화 좌표 사용
+- 이미지 상단=0, 이미지 하단=1000 (y축)
+- 이미지 왼쪽=0, 이미지 오른쪽=1000 (x축)
+- 이미지 전체 영역을 사용하세요. 예: 이미지 중앙 요소는 y≈500, 이미지 하단 요소는 y≈800-1000
+- 참고용 이미지 크기: {api_width}x{api_height}px
 
-작업: 핵심 시각 요소 5-15개를 찾고 이탈 위험도 분석
+작업: 이미지 상단부터 하단까지 전체 스캔하여 핵심 시각 요소 5-15개를 찾고 이탈 위험도 분석
 
 규칙 (소비자 관점):
 1. 기본 원칙: 당신은 이 상품 페이지를 처음 보는 소비자입니다. 기술적 분석이 아닌 소비자의 감정과 시각적 경험을 기준으로 판단하세요.
@@ -278,19 +293,24 @@ def _normalize_box_2d_pixel_to_1000(
     if not box_px or len(box_px) != 4 or width <= 0 or height <= 0:
         return [0, 0, 0, 0]
     ymin, xmin, ymax, xmax = box_px
-    ymin_n = int(ymin * 1000 / height)
-    xmin_n = int(xmin * 1000 / width)
-    ymax_n = int(ymax * 1000 / height)
-    xmax_n = int(xmax * 1000 / width)
+    
+    # 부동소수점으로 정밀하게 계산 후 정수 변환
+    ymin_n = int(ymin * 1000.0 / height)
+    xmin_n = int(xmin * 1000.0 / width)
+    ymax_n = int(ymax * 1000.0 / height)
+    xmax_n = int(xmax * 1000.0 / width)
+    
     ymin_n = _clamp_int(ymin_n, 0, 1000)
     xmin_n = _clamp_int(xmin_n, 0, 1000)
     ymax_n = _clamp_int(ymax_n, 0, 1000)
     xmax_n = _clamp_int(xmax_n, 0, 1000)
-    # 최소 크기 보장(정규화 공간)
+    
+    # 최소 크기 보장: 0이 되는 것만 방지 (좌표를 변경하지 않음)
     if ymax_n <= ymin_n:
         ymax_n = min(1000, ymin_n + 1)
     if xmax_n <= xmin_n:
         xmax_n = min(1000, xmin_n + 1)
+    
     return [ymin_n, xmin_n, ymax_n, xmax_n]
 
 
@@ -313,12 +333,18 @@ def _ensure_point_schema_normalized_1000(
     # box_2d 정규화 통일
     if "box_2d" in out and isinstance(out["box_2d"], list) and len(out["box_2d"]) == 4:
         box = out["box_2d"]
-        # 기존 파이프라인에서는 box_2d가 픽셀일 수 있어 디버그로 보존하고 정규화로 변환
         if all(isinstance(v, (int, float)) for v in box):
-            # 픽셀일 가능성이 높으므로 box_2d_px로 보관 후 정규화
-            box_px = [int(v) for v in box]
-            out["box_2d_px"] = box_px
-            out["box_2d"] = _normalize_box_2d_pixel_to_1000(box_px, width, height)
+            box_values = [int(v) for v in box]
+            
+            # convert_tile_coordinates_to_original에서 반환된 좌표는 항상 픽셀 좌표
+            # 따라서 항상 정규화 필요
+            # box_2d_px가 이미 있으면 픽셀 좌표로 확실히 판단
+            # box_2d_px가 없어도 convert_tile_coordinates_to_original에서 반환된 좌표는
+            # 항상 픽셀 좌표이므로, 항상 정규화 필요
+            
+            if "box_2d_px" not in out:
+                out["box_2d_px"] = box_values
+            out["box_2d"] = _normalize_box_2d_pixel_to_1000(box_values, width, height)
 
     return out
 
@@ -561,12 +587,36 @@ async def analyze_tile(
         # JSON 파싱
         result_data = extract_json_from_text(response.text)
 
-        # result_data가 리스트인 경우 처리
+        # result_data가 리스트인 경우 처리 (배열 형식 응답)
         if isinstance(result_data, list):
             if result_data and isinstance(result_data[0], dict):
                 result_data = result_data[0]
             else:
                 result_data = {"points": result_data}
+        
+        # y좌표 범위 검증 및 스케일 보정
+        if result_data and "points" in result_data:
+            points = result_data.get("points", [])
+            if points:
+                y_values = []
+                for p in points:
+                    if "box_2d" in p and len(p["box_2d"]) >= 3:
+                        y_values.append(p["box_2d"][0])  # ymin
+                        y_values.append(p["box_2d"][2])  # ymax
+                
+                if y_values:
+                    max_y = max(y_values)
+                    
+                    # 스케일 보정: max_y가 600 미만이면 비정상적으로 축소된 좌표로 판단
+                    if max_y < 600 and max_y > 0:
+                        scale_factor = 1000.0 / max_y
+                        safe_print(f"[보정] 타일 {tile_index + 1} y좌표 스케일 보정 적용 (max={max_y}, x{scale_factor:.2f})", flush=True)
+                        
+                        for p in points:
+                            if "box_2d" in p and len(p["box_2d"]) >= 4:
+                                box = p["box_2d"]
+                                box[0] = min(1000, int(box[0] * scale_factor))  # ymin
+                                box[2] = min(1000, int(box[2] * scale_factor))  # ymax
 
         if not isinstance(result_data, dict):
             result_data = {}
@@ -668,7 +718,37 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
             flush=True,
         )
 
-        # 3. 타일 병렬 분석
+        # 2.5. Saliency map 생성 준비 (리사이즈된 전체 이미지 재구성)
+        # 리사이즈된 전체 이미지 재구성
+        safe_print("리사이즈된 전체 이미지 재구성 중...", flush=True)
+        resized_full_image = np.zeros((total_image_height, total_image_width, 3), dtype=np.uint8)
+        for tile in tiles:
+            tile_h = tile.image.shape[0]
+            resized_full_image[tile.y_offset:tile.y_offset + tile_h, :] = tile.image
+        
+        # Saliency map 생성 함수 (별도 스레드에서 실행)
+        def generate_saliency():
+            """별도 스레드에서 saliency map 생성"""
+            if not SALIENCY_AVAILABLE:
+                safe_print("[Saliency] Saliency 기능이 비활성화되어 있습니다.", flush=True)
+                return None, 0.0
+            try:
+                overlay, proc_time = create_saliency_overlay_image(
+                    resized_full_image,
+                    max_height=5000,
+                    alpha=0.7,  # 보라색 오버레이 투명도 (낮을수록 덜 진함)
+                    tot_bins=8,
+                    use_tiles=True,  # 타일 단위로 처리 (더 정확함)
+                    max_tile_height=2500  # 타일 최대 높이
+                )
+                return overlay, proc_time
+            except Exception as e:
+                safe_print(f"[Saliency] 오류: {str(e)}", flush=True)
+                import traceback
+                traceback.print_exc()
+                return None, 0.0
+
+        # 3. 타일 병렬 분석 및 Saliency map 생성 (병렬 실행)
         safe_print("AI 분석 중...", flush=True)
         all_tile_results = []
         analysis_result = {}
@@ -684,12 +764,34 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
             )
             tasks.append(task)
 
+        # Saliency map 생성도 병렬로 시작 (ThreadPoolExecutor 사용)
+        loop = asyncio.get_event_loop()
+        executor = ThreadPoolExecutor(max_workers=1)
+        saliency_future = loop.run_in_executor(executor, generate_saliency)
+        safe_print("Saliency map 생성 시작 (타일 분석과 병렬)...", flush=True)
+        
         # asyncio.gather로 실제 병렬 실행 (순서 보장)
         # return_exceptions=True: 하나의 타일이 실패해도 나머지는 계속 진행
         safe_print("모든 타일 분석 시작 (병렬)...", flush=True)
         results = await asyncio.gather(*tasks, return_exceptions=True)
         elapsed_time = time.time() - start_time
         safe_print(f"전체 타일 분석 완료: {elapsed_time:.2f}초", flush=True)
+        
+        # Saliency map 생성 완료 대기
+        saliency_overlay_image = None
+        saliency_time = 0.0
+        try:
+            saliency_overlay_image, saliency_time = await saliency_future
+            if saliency_overlay_image is not None:
+                safe_print(f"Saliency map 생성 완료: {saliency_time:.2f}초", flush=True)
+            else:
+                safe_print("Saliency map 생성 실패 (기존 분석 결과는 정상 반환)", flush=True)
+        except Exception as e:
+            safe_print(f"Saliency map 생성 중 오류: {str(e)}", flush=True)
+            import traceback
+            traceback.print_exc()
+        finally:
+            executor.shutdown(wait=False)
 
         # 결과 처리
         for i, result in enumerate(results):
@@ -740,6 +842,23 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
                 )
             )
 
+        # 5.5. Saliency map 오버레이 이미지를 base64로 인코딩
+        heatmap_image_base64 = ""
+        if saliency_overlay_image is not None:
+            try:
+                # RGB -> BGR 변환 (OpenCV는 BGR 사용)
+                overlay_bgr = cv2.cvtColor(saliency_overlay_image, cv2.COLOR_RGB2BGR)
+                # PNG로 인코딩
+                ok, buf = cv2.imencode(".png", overlay_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+                if ok:
+                    b64 = base64.b64encode(buf).decode("utf-8")
+                    heatmap_image_base64 = f"data:image/png;base64,{b64}"
+                    safe_print("Saliency 오버레이 이미지 인코딩 완료", flush=True)
+                else:
+                    safe_print("Saliency 오버레이 이미지 인코딩 실패", flush=True)
+            except Exception as e:
+                safe_print(f"Saliency 오버레이 이미지 인코딩 중 오류: {str(e)}", flush=True)
+
         # 디버그 오버레이 옵션 (히트맵과 무관한 별도 기능)
         debug_overlay_enabled = request.query_params.get("debug_overlay", "0") in (
             "1",
@@ -763,7 +882,7 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
             )
 
         result_payload = {
-            "heatmap_image": "",  # 히트맵 제거됨 (나중에 재구현 예정)
+            "heatmap_image": heatmap_image_base64,  # Saliency map 오버레이 이미지
             "saliency_points": final_points_normalized,
             "analysis": analysis_result,
             "image_height": total_image_height,

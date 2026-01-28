@@ -203,17 +203,18 @@ def convert_tile_coordinates_to_original(
     
     # 2단계: API 이미지 좌표를 타일 이미지 좌표로 변환 (API 리사이즈 보정)
     # API 이미지가 타일을 리사이즈한 것이므로 스케일 역변환 필요
-    scale_x = tile.tile_width / api_width
-    scale_y = tile.tile_height / api_height
+    # 타일은 최대 2500px이므로 API 리사이즈(4000px 제한)는 발생하지 않지만,
+    # 정수 변환 등으로 인한 미세한 차이가 있을 수 있으므로 정확한 스케일 계산
+    scale_x = tile.tile_width / api_width if api_width > 0 else 1.0
+    scale_y = tile.tile_height / api_height if api_height > 0 else 1.0
     
+    # 2단계: API 픽셀 좌표를 타일 픽셀 좌표로 변환
     tile_xmin = api_xmin * scale_x
     tile_ymin = api_ymin * scale_y
     tile_xmax = api_xmax * scale_x
     tile_ymax = api_ymax * scale_y
     
     # 3단계: 타일 좌표를 전체 이미지 좌표로 변환 (Y 오프셋 추가)
-    # X 좌표는 그대로 (타일은 전체 너비를 사용)
-    # Y 좌표는 타일의 시작 위치(y_offset)를 더함
     final_xmin = int(tile_xmin)
     final_xmax = int(tile_xmax)
     final_ymin = int(tile_ymin + tile.y_offset)
@@ -232,6 +233,10 @@ def convert_tile_coordinates_to_original(
     # 중심 좌표 계산
     element_copy['x'] = (final_xmin + final_xmax) // 2
     element_copy['y'] = (final_ymin + final_ymax) // 2
+    
+    # 디버그 플래그 제거 (다음 변환을 위해)
+    if '_debug_logged' in element_copy:
+        del element_copy['_debug_logged']
     
     return element_copy
 
