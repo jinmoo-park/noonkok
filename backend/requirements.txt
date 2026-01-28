@@ -6,6 +6,5 @@ pillow
 opencv-python-headless
 numpy
 python-dotenv
-scipy>=1.11.0
-scikit-image
 jinja2
+psutil

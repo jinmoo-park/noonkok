@@ -12,7 +12,16 @@ import base64
 import traceback
 import asyncio
 import time
+import gc
+import sys
 from typing import Tuple, List, Dict, Any
+
+# psutil은 선택적 의존성 (메모리 모니터링용)
+try:
+    import psutil
+    PSUTIL_AVAILABLE = True
+except ImportError:
+    PSUTIL_AVAILABLE = False
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi import Request
@@ -49,6 +58,17 @@ def safe_print(message, flush=False):
         except:
             # Last resort: print without special characters
             print(str(message)[:100], flush=flush)
+
+
+def get_memory_usage_mb() -> float:
+    """현재 프로세스의 메모리 사용량을 MB 단위로 반환"""
+    if not PSUTIL_AVAILABLE:
+        return 0.0
+    try:
+        process = psutil.Process(os.getpid())
+        return process.memory_info().rss / 1024 / 1024
+    except Exception:
+        return 0.0
 
 
 app = FastAPI()
@@ -192,8 +212,40 @@ def create_analysis_prompt(
 이미지 크기: {api_width}x{api_height}px
 
 작업: 핵심 시각 요소 5-15개를 찾고 이탈 위험도 분석
-- drop_off_risk: High/Medium/Low
-- High/Medium만 drop_off_reason 작성, Low는 빈 문자열
+
+규칙 (소비자 관점):
+1. 기본 원칙: 당신은 이 상품 페이지를 처음 보는 소비자입니다. 기술적 분석이 아닌 소비자의 감정과 시각적 경험을 기준으로 판단하세요.
+
+2. 정보 중요성 판단 (모든 요소 분석 전 필수):
+   - 중요하지 않은 정보 (이탈 위험 평가 제외):
+     * 시험 기관/대상/기간 정보, 법적 고지, 각주, 부가 정보
+     * 제품 이미지 내부의 성분/상세 정보 (성분표는 별도 제공)
+     * 인증서 내부 세부 내용 (인증 마크 자체는 중요)
+   - 중요한 정보 (이탈 위험 평가 대상):
+     * 제품명, 브랜드명, 주요 제품 특징, 핵심 혜택, 제품 설명, 인증 마크
+     * 참고: 상세페이지 이미지이므로 가격/구매버튼/CTA는 없음
+
+3. 제품 이미지 특별 규칙:
+   - 제품 이미지는 비주얼(디자인, 색상, 레이아웃, 시각적 매력)만 평가
+   - 내부 텍스트 가독성은 평가하지 않음 ("이 제품이 갖고 싶은 비주얼인가?"만 판단)
+
+4. 이탈 위험도 판단 기준:
+   - High: 명확한 시각적 문제 (소비자가 "너무 불편하다/이해하기 어렵다"고 느낌)
+   - Medium: 약간의 시각적 문제 (소비자가 "약간 불편하지만 참을 수 있다"고 느낌)
+   - Low: 문제없음 또는 소비자가 읽지 않는 정보
+
+5. 금지 사항:
+   - 기술적 분석 ("텍스트가 작아서 이탈이다")
+   - 추론적 판단 ("근거가 없어서 신뢰할 수 없다")
+   - 텍스트 내용 기반 판단
+
+6. 평가 원칙:
+   - 소비자가 읽지 않는 정보 → Low (이탈 위험 아님)
+   - 중요한 정보에서 명확한 문제 없음 → Low
+   - 작은 불편함 → Medium, 명확한 불편함 → High
+
+- drop_off_risk: High/Medium/Low (소비자 관점, 엄격한 기준)
+- High/Medium만 drop_off_reason 작성 (소비자 관점 설명 + 정보 중요성 여부 언급, 제품 이미지는 비주얼만), Low는 빈 문자열
 
 JSON 형식으로 응답 (한글로 작성):
 {{"points": [{{"type": "text", "label": "요소명", "score": 0.9, "box_2d": [50,100,120,900], "drop_off_risk": "Low", "drop_off_reason": ""}}]{analysis_part}}}"""
@@ -548,7 +600,32 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
         # 1. 이미지 로드
         safe_print("이미지 로딩 중...", flush=True)
         contents = await file.read()
-        pil_image = Image.open(io.BytesIO(contents)).convert("RGB")
+        original_size_mb = len(contents) / 1024 / 1024
+        safe_print(f"업로드된 파일 크기: {original_size_mb:.2f}MB, 파일명: {file.filename}", flush=True)
+        
+        pil_image = Image.open(io.BytesIO(contents))
+        image_format = pil_image.format
+        file_extension = file.filename.lower().split('.')[-1] if file.filename else ""
+        
+        safe_print(f"이미지 포맷 감지: PIL format={image_format}, 파일 확장자={file_extension}", flush=True)
+        
+        # PNG 파일인 경우 JPG로 변환하여 메모리 사용량 감소
+        # 파일 확장자 또는 PIL format으로 PNG 확인
+        is_png = (image_format == "PNG" or file_extension == "png")
+        
+        if is_png:
+            safe_print("PNG 파일 감지, JPG로 변환 중...", flush=True)
+            # 메모리 내에서 JPG로 변환 (품질 85%)
+            jpg_buffer = io.BytesIO()
+            pil_image.convert("RGB").save(jpg_buffer, format="JPEG", quality=85, optimize=True)
+            jpg_size = jpg_buffer.tell()
+            jpg_buffer.seek(0)
+            pil_image = Image.open(jpg_buffer)
+            safe_print(f"JPG 변환 완료 (원본: {original_size_mb:.2f}MB, 변환 후: {jpg_size / 1024 / 1024:.2f}MB, 압축률: {(1 - jpg_size/len(contents))*100:.1f}%)", flush=True)
+        else:
+            safe_print(f"PNG가 아니므로 변환하지 않음 (포맷: {image_format or file_extension})", flush=True)
+        
+        pil_image = pil_image.convert("RGB")
         image_np = np.array(pil_image)
 
         original_height, original_width = image_np.shape[:2]
@@ -627,18 +704,9 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
         )
         safe_print(f"중복 제거 완료: {len(filtered_elements)}개 요소", flush=True)
 
-        # 5. 히트맵 생성
-        safe_print(
-            f"히트맵 생성 시작 (이미지 크기: {total_image_width}x{total_image_height})...",
-            flush=True,
-        )
-        image_bgr = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)
-        resized_image_bgr = cv2.resize(
-            image_bgr, (total_image_width, total_image_height)
-        )
-
-        # 요소 좌표를 정규화된 좌표(0-1000)로 변환 (히트맵 생성 함수 입력용)
-        heatmap_points = []
+        # 5. 최종 결과 준비 (히트맵 제거됨)
+        # 요소 좌표를 정규화된 좌표(0-1000)로 변환
+        final_points_normalized = []
         for elem in filtered_elements:
             pt_copy = elem.copy()
             if "x" in elem and "y" in elem:
@@ -649,117 +717,14 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
                 center_x, center_y = get_center_from_box_2d(box)
                 pt_copy["x"] = int(center_x * 1000 / total_image_width)
                 pt_copy["y"] = int(center_y * 1000 / total_image_height)
-            heatmap_points.append(pt_copy)
-
-        # 6. 히트맵 직접 생성 (Gaussian 블러 기반)
-        height, width = resized_image_bgr.shape[:2]
-        heatmap = np.zeros((height, width), dtype=np.float32)
-
-        # 포인트 크기에 따른 Sigma 계산 (너비 기준 + 상한선)
-        # 긴 이미지(750x20000 등)에서 높이 기준 계산 시 ROI가 비정상적으로 커지는 문제 방지
-        sigma = min(width * 0.03, 50)  # 최대 50px로 제한
-
-        # 각 포인트에 Gaussian blob 추가
-        total_points = len(heatmap_points)
-        safe_print(
-            f"  Gaussian blob 계산 중: {total_points}개 포인트 (sigma={sigma:.1f}, roi_size={int(sigma * 4)}px)...",
-            flush=True,
-        )
-        for idx, pt in enumerate(heatmap_points):
-            px = int((pt.get("x", 0) / 1000.0) * width)
-            py = int((pt.get("y", 0) / 1000.0) * height)
-
-            if 0 <= px < width and 0 <= py < height:
-                score = pt.get("score", 1.0)
-
-                # 효율적인 Gaussian blob 생성 (전체 이미지 대신 ROI만)
-                roi_size = int(sigma * 4)
-                x1 = max(0, px - roi_size)
-                x2 = min(width, px + roi_size)
-                y1 = max(0, py - roi_size)
-                y2 = min(height, py + roi_size)
-
-                # ROI 내에서 Gaussian 계산
-                yy, xx = np.mgrid[y1:y2, x1:x2]
-                gaussian = np.exp(-((xx - px) ** 2 + (yy - py) ** 2) / (2 * sigma**2))
-                heatmap[y1:y2, x1:x2] += gaussian * score
-
-            # 진행 로그 (20개마다 또는 마지막)
-            if (idx + 1) % 20 == 0 or idx == total_points - 1:
-                safe_print(
-                    f"  히트맵 포인트 처리: {idx + 1}/{total_points}", flush=True
+            
+            final_points_normalized.append(
+                _ensure_point_schema_normalized_1000(
+                    pt_copy, total_image_width, total_image_height
                 )
-
-        # 정규화
-        if np.max(heatmap) > 0:
-            heatmap = heatmap / np.max(heatmap)
-
-        # 대비 강화 (더 강한 감마 보정으로 집중 영역과 비집중 영역 대비 확대)
-        heatmap = np.power(heatmap, 0.4)  # 0.7 → 0.4로 변경하여 대비 강화
-
-        # uint8로 변환
-        heatmap_uint8 = (heatmap * 255).astype(np.uint8)
-        safe_print("히트맵 생성 완료, 인코딩 중...", flush=True)
-
-        # 7. 히트맵을 PNG로 인코딩 (스포트라이트 스타일)
-
-        # 파란색 RGBA 이미지 생성
-        heatmap_rgba = np.zeros((height, width, 4), dtype=np.uint8)
-        heatmap_rgba[:, :, 0] = 0  # R = 0
-        heatmap_rgba[:, :, 1] = 50  # G = 50 (약간의 녹색으로 시안 느낌)
-        heatmap_rgba[:, :, 2] = 170  # B = 170 (진한 파란색)
-
-        # 알파 채널: 집중도 높은 곳 = 완전 투명(0), 낮은 곳 = 반투명 검정(높은 값)
-        # heatmap_uint8: 0(집중 안됨) ~ 255(집중됨)
-        # 역전하여 알파 계산: 집중도 높으면 알파 낮음(투명), 낮으면 알파 높음(어둡게)
-        inverted = 255 - heatmap_uint8
-
-        # 알파 값 조정: 강한 대비 그라데이션
-        # 집중도 0% → 알파 220 (매우 어둡게), 집중도 100% → 알파 0 (완전 투명)
-        # 감마 보정을 더 강하게 하여 비집중 영역을 더 어둡게
-        alpha_normalized = inverted.astype(np.float32) / 255.0
-        alpha_normalized = np.power(
-            alpha_normalized, 0.4
-        )  # 0.5 → 0.4로 변경하여 더 강한 대비
-        alpha = (alpha_normalized * 220).astype(
-            np.uint8
-        )  # 최대 알파 240 → 220으로 조정
-        heatmap_rgba[:, :, 3] = alpha
-
-        final_points = heatmap_points
-
-        # 이미지가 너무 크면 추가 리사이징
-        MAX_HEIGHT = 6000
-        if heatmap_rgba.shape[0] > MAX_HEIGHT:
-            scale = MAX_HEIGHT / heatmap_rgba.shape[0]
-            new_width = int(heatmap_rgba.shape[1] * scale)
-            heatmap_rgba = cv2.resize(heatmap_rgba, (new_width, MAX_HEIGHT))
-
-        # PNG 인코딩
-        encode_params = [cv2.IMWRITE_PNG_COMPRESSION, 6]
-        is_success, buffer = cv2.imencode(".png", heatmap_rgba, encode_params)
-
-        if not is_success:
-            raise HTTPException(status_code=500, detail="히트맵 이미지 인코딩 실패")
-
-        heatmap_base64 = base64.b64encode(buffer).decode("utf-8")
-        base64_size_mb = len(heatmap_base64) / 1024 / 1024
-
-        if base64_size_mb > 25:
-            raise HTTPException(
-                status_code=500,
-                detail=f"히트맵 이미지가 너무 큼 ({base64_size_mb:.2f} MB)",
             )
 
-        # 최종 결과 준비
-        final_points_normalized = [
-            _ensure_point_schema_normalized_1000(
-                pt, total_image_width, total_image_height
-            )
-            for pt in (final_points or [])
-        ]
-
-        # 디버그 오버레이 옵션
+        # 디버그 오버레이 옵션 (히트맵과 무관한 별도 기능)
         debug_overlay_enabled = request.query_params.get("debug_overlay", "0") in (
             "1",
             "true",
@@ -769,6 +734,11 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
         )
         debug_overlay_image = ""
         if debug_overlay_enabled:
+            # 디버그 오버레이용 이미지 준비
+            image_bgr = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)
+            resized_image_bgr = cv2.resize(
+                image_bgr, (total_image_width, total_image_height)
+            )
             debug_overlay_image = _render_debug_overlay_png_base64(
                 resized_image_bgr=resized_image_bgr,
                 points_normalized=final_points_normalized,
@@ -777,7 +747,7 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
             )
 
         result_payload = {
-            "heatmap_image": f"data:image/png;base64,{heatmap_base64}",
+            "heatmap_image": "",  # 히트맵 제거됨 (나중에 재구현 예정)
             "saliency_points": final_points_normalized,
             "analysis": analysis_result,
             "image_height": total_image_height,
