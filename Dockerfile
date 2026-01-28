@@ -24,10 +24,13 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies
+# Install system dependencies including Node.js
 RUN apt-get update && apt-get install -y \
-    libgl1-mesa-glx \
+    libgl1 \
     libglib2.0-0 \
+    curl \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy Python requirements
@@ -42,7 +45,8 @@ COPY backend ./backend
 
 # Copy Next.js build from previous stage
 COPY --from=nextjs-builder /app/.next ./.next
-COPY --from=nextjs-builder /app/public ./public
+# Create empty public directory (Next.js may not have one)
+RUN mkdir -p ./public
 COPY --from=nextjs-builder /app/package*.json ./
 COPY --from=nextjs-builder /app/node_modules ./node_modules
 

@@ -1,0 +1,8 @@
+{
+  "PROJECT_ID": "order-scraping-479501",
+  "SERVICE_NAME": "noonkok",
+  "REGION": "asia-northeast3",
+  "MEMORY": "4Gi",
+  "TIMEOUT": "600",
+  "COMMIT_SHA": "latest"
+}

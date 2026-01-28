@@ -6,7 +6,11 @@ export async function POST(request: NextRequest) {
   try {
     const formData = await request.formData();
     
-    const backendUrl = 'http://localhost:8080/analyze';
+    // FastAPI runs on internal port, Next.js proxies to it
+    // Use environment variable if set, otherwise default to 8081
+    // In Cloud Run, both services run in the same container, so localhost works
+    const fastApiPort = process.env.FASTAPI_PORT || '8081';
+    const backendUrl = `http://localhost:${fastApiPort}/analyze`;
     
     const response = await fetch(backendUrl, {
       method: 'POST',

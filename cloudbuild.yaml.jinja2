@@ -4,9 +4,9 @@ steps:
     args:
       - 'build'
       - '-t'
-      - 'gcr.io/$PROJECT_ID/$SERVICE_NAME:$COMMIT_SHA'
+      - 'gcr.io/$PROJECT_ID/$_SERVICE_NAME:{{ COMMIT_SHA }}'
       - '-t'
-      - 'gcr.io/$PROJECT_ID/$SERVICE_NAME:latest'
+      - 'gcr.io/$PROJECT_ID/$_SERVICE_NAME:latest'
       - '.'
     id: 'build-image'
 
@@ -14,14 +14,14 @@ steps:
   - name: 'gcr.io/cloud-builders/docker'
     args:
       - 'push'
-      - 'gcr.io/$PROJECT_ID/$SERVICE_NAME:$COMMIT_SHA'
+      - 'gcr.io/$PROJECT_ID/$_SERVICE_NAME:{{ COMMIT_SHA }}'
     id: 'push-image-sha'
     waitFor: ['build-image']
 
   - name: 'gcr.io/cloud-builders/docker'
     args:
       - 'push'
-      - 'gcr.io/$PROJECT_ID/$SERVICE_NAME:latest'
+      - 'gcr.io/$PROJECT_ID/$_SERVICE_NAME:latest'
     id: 'push-image-latest'
     waitFor: ['build-image']
 
@@ -31,28 +31,28 @@ steps:
     args:
       - 'run'
       - 'deploy'
-      - '$SERVICE_NAME'
+      - '$_SERVICE_NAME'
       - '--image'
-      - 'gcr.io/$PROJECT_ID/$SERVICE_NAME:$COMMIT_SHA'
+      - 'gcr.io/$PROJECT_ID/$_SERVICE_NAME:{{ COMMIT_SHA }}'
       - '--platform'
       - 'managed'
       - '--region'
-      - '$REGION'
+      - '$_REGION'
       - '--allow-unauthenticated'
       - '--memory'
-      - '$MEMORY'
+      - '$_MEMORY'
       - '--timeout'
-      - '$TIMEOUT'
+      - '$_TIMEOUT'
       - '--port'
       - '8080'
       - '--set-env-vars'
-      - 'GEMINI_API_KEY=$GEMINI_API_KEY'
+      - 'GEMINI_API_KEY=$_GEMINI_API_KEY,FASTAPI_PORT=8081'
     id: 'deploy-cloud-run'
     waitFor: ['push-image-sha']
 
 images:
-  - 'gcr.io/$PROJECT_ID/$SERVICE_NAME:$COMMIT_SHA'
-  - 'gcr.io/$PROJECT_ID/$SERVICE_NAME:latest'
+  - 'gcr.io/$PROJECT_ID/$_SERVICE_NAME:{{ COMMIT_SHA }}'
+  - 'gcr.io/$PROJECT_ID/$_SERVICE_NAME:latest'
 
 options:
   machineType: 'E2_HIGHCPU_8'
