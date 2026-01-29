@@ -671,7 +671,13 @@ export default function Home() {
                                 )}
 
                                 <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                                  <span className="text-[10px] text-slate-400">집중도 {(point.score * 100).toFixed(0)}%</span>
+                                  <span className="text-[10px] text-slate-400">
+                                    집중도 <span className={cn(
+                                      "font-bold",
+                                      Math.round(point.score * 100) >= 80 ? "text-blue-500" :
+                                      Math.round(point.score * 100) < 60 ? "text-red-500" : ""
+                                    )}>{(point.score * 100).toFixed(0)}%</span>
+                                  </span>
                                   {isHighRisk && (
                                     <span className="text-xs font-bold text-red-600 bg-red-100 px-1.5 py-0.5 rounded-full">⚠️ 이탈 위험</span>
                                   )}

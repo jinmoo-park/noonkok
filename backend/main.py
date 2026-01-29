@@ -44,7 +44,7 @@ from coordinate_transformer import get_center_from_box_2d
 
 # Saliency processor는 선택적 의존성 (오류 시 graceful degradation)
 try:
-    from saliency_processor import create_saliency_overlay_image
+    from saliency_processor import create_saliency_overlay_image, create_saliency_map_from_gemini_points
     SALIENCY_AVAILABLE = True
 except ImportError as e:
     safe_print(f"[Warning] Saliency processor를 로드할 수 없습니다: {str(e)}", flush=True)
@@ -226,7 +226,12 @@ def create_analysis_prompt(
 - 이미지 전체 영역을 사용하세요. 예: 이미지 중앙 요소는 y≈500, 이미지 하단 요소는 y≈800-1000
 - 참고용 이미지 크기: {api_width}x{api_height}px
 
-작업: 이미지 상단부터 하단까지 전체 스캔하여 핵심 시각 요소 5-15개를 찾고 이탈 위험도 분석
+작업: 이미지 상단부터 하단까지 전체 스캔하여 보이는 모든 주요 디자인 요소(텍스트 블록, 제품 이미지, 배너, 아이콘, 인증 마크 등)를 빠짐없이 식별하고 이탈 위험도 분석
+
+개수 규칙:
+- 고정 개수 없음: 실제로 보이는 요소만 식별 (요소가 적으면 적게, 많으면 많이)
+- 억지로 만들어내지 말 것: 여백이나 단순 배경은 요소로 취급하지 않음
+- 상한선: 최대 25개 (넘으면 중요도 높은 것 우선)
 
 규칙 (소비자 관점):
 1. 기본 원칙: 당신은 이 상품 페이지를 처음 보는 소비자입니다. 기술적 분석이 아닌 소비자의 감정과 시각적 경험을 기준으로 판단하세요.
@@ -268,15 +273,23 @@ def create_analysis_prompt(
    - 기술적 분석 (중요도, 맥락 판단없이 "텍스트가 작아서 이탈이다")
    - 추론적 판단 ("근거가 없어서 신뢰할 수 없다")
    - 텍스트 내용 기반 판단
+   - **추측성 서술 금지**: "이미지가 잘려있다", "정보가 누락되었다", "확인하기 어렵다"와 같이 실제로 보이지 않는 내용을 추측하여 서술하지 말 것
+   - **없는 문제 만들지 말 것**: 이미지에 명확히 보이는 시각적 문제만 지적. 보이지 않는 부분이나 가려진 부분에 대해 문제가 있다고 가정하지 말 것
 
-6. 평가 원칙 (Scoring Guidelines):
+6. drop_off_reason 작성 원칙 (매우 중요):
+   - **오직 이미지에서 실제로 볼 수 있는 것만 기술**할 것
+   - 추측이나 가정 금지 (예: "~일 수 있다", "~로 보인다", "~가 없어서" 등 사용 금지)
+   - 구체적이고 시각적으로 확인 가능한 문제만 언급 (예: "텍스트가 배경과 대비가 낮아 읽기 어려움", "요소가 빽빽하게 배치됨")
+   - 이미지에 정보가 명확히 보인다면 "확인하기 어렵다"고 하지 말 것
+
+7. 평가 원칙 (Scoring Guidelines):
    - **기본값은 Medium이다:** 완벽하게 매력적이지 않다면 Low를 주지 마라.
    - **소비자가 읽지 않는 정보는 High Risk다:** 읽지 않고 스크롤을 내리게 만드는 섹션은 고객의 집중력을 갉아먹는 '이탈 가속 구간'으로 간주한다. (단순히 "읽지 않음"이 아니라 "흐름 방해"로 평가)
    - **시인성(Visibility)과 매력도(Attractiveness)를 구분하라:** 글씨가 잘 보인다고 해서 이탈하지 않는 것은 아니다. 내용이 지루하면 이탈한다.
    - **90점 이상 금지:** 애플(Apple) 공식 홈페이지 수준의 완벽한 UX가 아니라면, 집중도 90% 이상은 논리적으로 불가능하다. 비판적으로 점수를 깎아라.
 
 - drop_off_risk: High/Medium/Low (소비자 관점, 엄격한 기준)
-- High/Medium만 drop_off_reason 작성 (소비자 관점 설명 + 정보 중요성 여부 언급, 제품 이미지는 비주얼만), Low는 빈 문자열
+- High/Medium만 drop_off_reason 작성: **이미지에서 실제로 보이는 문제만** 구체적으로 기술 (추측 금지). Low는 빈 문자열
 
 JSON 형식으로 응답 (한글로 작성):
 {{"points": [{{"type": "text", "label": "요소명", "score": 0.9, "box_2d": [50,100,120,900], "drop_off_risk": "Low", "drop_off_reason": ""}}]{analysis_part}}}"""
@@ -726,29 +739,7 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
             tile_h = tile.image.shape[0]
             resized_full_image[tile.y_offset:tile.y_offset + tile_h, :] = tile.image
         
-        # Saliency map 생성 함수 (별도 스레드에서 실행)
-        def generate_saliency():
-            """별도 스레드에서 saliency map 생성"""
-            if not SALIENCY_AVAILABLE:
-                safe_print("[Saliency] Saliency 기능이 비활성화되어 있습니다.", flush=True)
-                return None, 0.0
-            try:
-                overlay, proc_time = create_saliency_overlay_image(
-                    resized_full_image,
-                    max_height=5000,
-                    alpha=0.7,  # 보라색 오버레이 투명도 (낮을수록 덜 진함)
-                    tot_bins=8,
-                    use_tiles=True,  # 타일 단위로 처리 (더 정확함)
-                    max_tile_height=2500  # 타일 최대 높이
-                )
-                return overlay, proc_time
-            except Exception as e:
-                safe_print(f"[Saliency] 오류: {str(e)}", flush=True)
-                import traceback
-                traceback.print_exc()
-                return None, 0.0
-
-        # 3. 타일 병렬 분석 및 Saliency map 생성 (병렬 실행)
+        # 3. 타일 병렬 분석
         safe_print("AI 분석 중...", flush=True)
         all_tile_results = []
         analysis_result = {}
@@ -764,34 +755,12 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
             )
             tasks.append(task)
 
-        # Saliency map 생성도 병렬로 시작 (ThreadPoolExecutor 사용)
-        loop = asyncio.get_event_loop()
-        executor = ThreadPoolExecutor(max_workers=1)
-        saliency_future = loop.run_in_executor(executor, generate_saliency)
-        safe_print("Saliency map 생성 시작 (타일 분석과 병렬)...", flush=True)
-        
         # asyncio.gather로 실제 병렬 실행 (순서 보장)
         # return_exceptions=True: 하나의 타일이 실패해도 나머지는 계속 진행
         safe_print("모든 타일 분석 시작 (병렬)...", flush=True)
         results = await asyncio.gather(*tasks, return_exceptions=True)
         elapsed_time = time.time() - start_time
         safe_print(f"전체 타일 분석 완료: {elapsed_time:.2f}초", flush=True)
-        
-        # Saliency map 생성 완료 대기
-        saliency_overlay_image = None
-        saliency_time = 0.0
-        try:
-            saliency_overlay_image, saliency_time = await saliency_future
-            if saliency_overlay_image is not None:
-                safe_print(f"Saliency map 생성 완료: {saliency_time:.2f}초", flush=True)
-            else:
-                safe_print("Saliency map 생성 실패 (기존 분석 결과는 정상 반환)", flush=True)
-        except Exception as e:
-            safe_print(f"Saliency map 생성 중 오류: {str(e)}", flush=True)
-            import traceback
-            traceback.print_exc()
-        finally:
-            executor.shutdown(wait=False)
 
         # 결과 처리
         for i, result in enumerate(results):
@@ -821,6 +790,64 @@ async def analyze_image(request: Request, file: UploadFile = File(...)):
             merged_elements, iou_threshold=0.55, center_dist_px=50
         )
         safe_print(f"중복 제거 완료: {len(filtered_elements)}개 요소", flush=True)
+
+        # 4.5. Gemini 분석 결과를 기반으로 Saliency map 생성
+        # 요소 좌표를 정규화된 좌표(0-1000)로 변환 (saliency map 생성용)
+        points_for_saliency = []
+        for elem in filtered_elements:
+            pt_copy = elem.copy()
+            if "x" in elem and "y" in elem:
+                pt_copy["x"] = int(elem["x"] * 1000 / total_image_width)
+                pt_copy["y"] = int(elem["y"] * 1000 / total_image_height)
+            elif "box_2d" in elem:
+                box = elem["box_2d"]
+                center_x, center_y = get_center_from_box_2d(box)
+                pt_copy["x"] = int(center_x * 1000 / total_image_width)
+                pt_copy["y"] = int(center_y * 1000 / total_image_height)
+            points_for_saliency.append(pt_copy)
+        
+        # Saliency map 생성 (Gemini 기반)
+        if SALIENCY_AVAILABLE and points_for_saliency:
+            try:
+                safe_print(f"Gemini 기반 Saliency map 생성 시작 ({len(points_for_saliency)}개 요소)...", flush=True)
+                saliency_start = time.time()
+                
+                def generate_saliency():
+                    """별도 스레드에서 saliency map 생성 (Gemini 점수 기반)"""
+                    try:
+                        overlay, proc_time = create_saliency_overlay_image(
+                            resized_full_image,
+                            gemini_points=points_for_saliency,  # Gemini 분석 결과 사용
+                            alpha=0.9,  # 비집중 영역을 더 확실히 어둡게
+                            gaussian_sigma=30.0,  # 커널 상한/약블러 기준
+                            min_focus_diameter_px=300,  # 투명(집중) 최소 지름
+                            max_focus_diameter_px=600,  # 투명(집중) 최대 지름
+                            focus_threshold=0.65,  # 이 이상이면 '완전 투명'으로 취급
+                            focus_softness=0.12,   # 경계 부드러움(작을수록 대비 강함)
+                            gamma=1.8,             # 대비 곡선(클수록 오버레이 vs 투명 대비 강함)
+                        )
+                        return overlay, proc_time
+                    except Exception as e:
+                        safe_print(f"[Saliency] 오류: {str(e)}", flush=True)
+                        import traceback
+                        traceback.print_exc()
+                        return None, 0.0
+                
+                # ThreadPoolExecutor로 별도 스레드에서 실행
+                loop = asyncio.get_event_loop()
+                executor = ThreadPoolExecutor(max_workers=1)
+                saliency_future = loop.run_in_executor(executor, generate_saliency)
+                saliency_overlay_image, saliency_time = await saliency_future
+                executor.shutdown(wait=False)
+                
+                if saliency_overlay_image is not None:
+                    safe_print(f"Gemini 기반 Saliency map 생성 완료: {saliency_time:.2f}초", flush=True)
+                else:
+                    safe_print("Saliency map 생성 실패 (기존 분석 결과는 정상 반환)", flush=True)
+            except Exception as e:
+                safe_print(f"Saliency map 생성 중 오류: {str(e)}", flush=True)
+                import traceback
+                traceback.print_exc()
 
         # 5. 최종 결과 준비 (히트맵 제거됨)
         # 요소 좌표를 정규화된 좌표(0-1000)로 변환

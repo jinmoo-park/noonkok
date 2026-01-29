@@ -5,6 +5,7 @@ google-genai
 pillow
 opencv-python-headless
 numpy
+scipy
 python-dotenv
 jinja2
 psutil
