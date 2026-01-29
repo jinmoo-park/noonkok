@@ -3,10 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 export const maxDuration = 300;
 
 export async function POST(request: NextRequest) {
-  // FastAPI runs on internal port, Next.js proxies to it
-  // Use environment variable if set, otherwise default to 8080
-  // In Cloud Run, both services run in the same container, so localhost works
-  // 로컬 개발: 백엔드는 8080, 배포 환경: start.sh에서 설정한 포트 사용
+  // FastAPI 포트: 로컬 8080, Cloud Run 8081 (FASTAPI_PORT)
   const fastApiPort = process.env.FASTAPI_PORT || '8080';
   const backendUrl = `http://localhost:${fastApiPort}/analyze`;
   

@@ -30,6 +30,17 @@ pip install -r requirements.txt
 
 This project does not have a testing framework set up. No test commands available.
 
+### Ports & API (로컬 vs Cloud Run)
+
+| 환경 | Next.js | FastAPI | 프론트 API |
+|------|---------|---------|------------|
+| **로컬** | 5000 (dev/start) | 8080 | `NEXT_PUBLIC_API_URL` 미설정 → `/api` (동일 오리진) |
+| **Cloud Run** | 8080 (PORT) | 8081 (내부) | `/api` |
+
+- 프론트는 `/api` 사용 권장. Next API 라우트(`/api/analyze`)가 백엔드로 프록시.
+- API 라우트가 호출하는 백엔드 주소: `FASTAPI_PORT` (로컬 기본 8080, Cloud Run 8081).
+- Cloud Run 배포 시 `FASTAPI_PORT=8081` 설정됨 (deploy/cloudbuild).
+
 ## Tech Stack
 
 ### Frontend
