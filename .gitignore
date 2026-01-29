@@ -16,12 +16,15 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# Env files
+# Env files (API 키 등 비밀 포함)
 .env
+.env.*
+!.env.example
 .env.local
 .env.development.local
 .env.test.local
 .env.production.local
+backend/.env
 
 # Python
 __pycache__/
@@ -39,9 +42,22 @@ venv/
 .vscode/
 .idea/
 
+# Tool / agent / cache
+.graphvibe/
+.local/
+.sisyphus/
+.replit
+
 # OS
 .DS_Store
 Thumbs.db
 
 # Misc
 *.log
+deployed-backup/
+attached_assets/
+*.pyc
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
