@@ -46,7 +46,7 @@ steps:
       - '--port'
       - '8080'
       - '--set-env-vars'
-      - 'GEMINI_API_KEY=$_GEMINI_API_KEY'
+      - 'GEMINI_API_KEY=$_GEMINI_API_KEY,FASTAPI_PORT=8081'
     id: 'deploy-cloud-run'
     waitFor: ['push-image-sha']
 
